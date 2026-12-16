@@ -272,7 +272,9 @@ class WindowHandoffTest(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(win._items[-1].status, 'Complete')
             self.assertEqual(target.read_bytes(), PAYLOAD)
-            row = download_store.DownloadStore().all()[-1]
+            store = download_store.DownloadStore()
+            row = store.all()[-1]
+            store.close()           # or Windows cannot delete the file until Python happens to collect it
             self.assertNotIn('session', json.dumps(dict(row)))      # cookies never stored
             # A second launch hands its link to this window instead of opening another one.
             self.assertTrue(gui._forward_to_running(['x', 'https://example.invalid/never.bin']))
