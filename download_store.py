@@ -48,6 +48,15 @@ CREATE TABLE IF NOT EXISTS downloads (
 );
 '''
 
+# Added in 1.6 (older databases get them when opened).
+#   quality     video quality chosen for this download (media_downloader.QUALITIES)
+#   signed_in   1 = started by a browser with the site's cookies. The cookies themselves are never stored.
+#   fixed_name  1 = the name was chosen (browser, "Save as"); 0 = the server's suggestion may replace it
+#   part_name   the name the unfinished pieces are stored under
+#   files       JSON list: unfinished files a video or torrent download created, so Remove can delete them
+NEW_COLUMNS = {'quality': 'TEXT', 'signed_in': 'INTEGER NOT NULL DEFAULT 0',
+               'fixed_name': 'INTEGER NOT NULL DEFAULT 0', 'part_name': 'TEXT', 'files': 'TEXT'}
+
 # Statuses that mean "still needs finishing" and should be auto-resumed on
 # the next app launch. 'Canceled'/'Paused' are deliberately excluded: the user
 # explicitly stopped those, so they stay put (with progress kept) until the
@@ -64,6 +73,10 @@ class DownloadStore:
         self._conn = sqlite3.connect(str(self._path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(SCHEMA)
+        have = {row['name'] for row in self._conn.execute('PRAGMA table_info(downloads)')}
+        for column, kind in NEW_COLUMNS.items():
+            if column not in have:
+                self._conn.execute(f'ALTER TABLE downloads ADD COLUMN {column} {kind}')
         self._conn.commit()
 
     def insert(self, url, dest, filename, connections,
@@ -82,7 +95,7 @@ class DownloadStore:
 
     def update(self, row_id, **fields):
         """Update a subset of safe columns for the given row id."""
-        allowed = {'connections', 'total', 'downloaded', 'status'}
+        allowed = {'connections', 'total', 'downloaded', 'status', 'filename', 'dest', *NEW_COLUMNS}
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
             return

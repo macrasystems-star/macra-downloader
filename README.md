@@ -41,7 +41,7 @@ made it free for everyone.
   a crash, a reboot or days later.
 - **Videos and torrents too.** Download from YouTube and about 1,000 other video
   sites, and open magnet links and `.torrent` files, all in the same app.
-- **Hands-free.** Copy a link anywhere and the download starts on its own.
+- **Handy.** Copy a file or video link anywhere and the app offers to download it.
 - **Clear progress.** A live progress bar with speed and time remaining for every
   download.
 - **Free and private.** No ads, no account, no tracking. Open source under the
@@ -62,9 +62,9 @@ All versions are on the [Releases page](https://github.com/macrasystems-star/mac
 
 ## How to use it
 
-1. Paste a link into the **URL** box (or just copy one, and the app picks it up).
+1. Paste a link, or several, into the box at the top (or drop one on the window).
 2. Choose where to save it.
-3. Press **Add Download**.
+3. Press **Add download**.
 
 That's it. Plain files, video pages, magnet links and `.torrent` files all go
 in the same box, and the app works out what to do with each.
@@ -94,11 +94,12 @@ python3 download_manager_gui.py
 
 Give the app a URL, choose a save folder, pick the number of parallel connections
 (1–32, **default 32**), press **Add Download**, and watch the progress bar,
-speed, total size and **ETA** column fill in as your file downloads.
+speed and time left fill in as your file downloads. Each block of the bar is one
+connection's piece of the file.
 
 Paste a **magnet link**, a bare **btih hash**, a **.torrent file path**, or an
 http(s) URL ending in **.torrent** and it is routed through the libtorrent
-engine instead (same progress/speed/ETA table):
+engine instead (same list, speed and time left):
 `pip install libtorrent` or `sudo apt install python3-libtorrent`.
 
 URLs to **video sites** (~1000 sites supported by yt-dlp) are detected
@@ -108,16 +109,19 @@ merge the best video + audio into one MP4
 (Linux: `sudo apt install ffmpeg`; Windows: `winget install ffmpeg`). Without ffmpeg the app falls back to the best
 single-file format automatically.
 
-**Extras**
-- **ETA column** — an estimated-time-left countdown updates live while a
-  download is running, with smoothed (calm, non-jumpy) speed & ETA readouts.
-- **Delete File** — right-click a finished download → *Delete File* to remove it
-  straight from the app (with a confirmation prompt).
-- **Database + resume** — every download is recorded in a local SQLite database
-  (Linux: `~/.local/share/download_manager/downloads.db`,
-  Windows: `%LOCALAPPDATA%\MacraDownloader\downloads.db`). Interrupted plain-file
-  downloads keep their partial `.part` files on disk, so the next time you open
-  the app they are **picked up and resumed automatically** — even days later.
+**Good to know**
+- **Queue**: 3 downloads run at once (change it in the status bar); the rest wait.
+- **Speed limit**: one limit for all downloads together, in the status bar.
+- **Safe resume**: unfinished data is kept in `.partN` files next to the download and
+  described in `.part.json` (size, ETag, date). If the file changed on the server, the
+  download starts again instead of mixing two versions. A lost connection is retried
+  by itself for several hours.
+- **Remove from list** deletes unfinished pieces but never a finished file. *Delete File*
+  moves the finished file to the trash.
+- **Videos**: choose the quality or *Audio only*; whole YouTube playlists can be added.
+- **Closing the window** while downloads run keeps them going in the system tray (*View* menu).
+- **History** is in a local SQLite database (Linux: `~/.local/share/download_manager/downloads.db`,
+  Windows: `%LOCALAPPDATA%\MacraDownloader\downloads.db`); settings are in `settings.json` beside it.
 
 > Note: the xcb (X11) rendering path needs `libxcb-cursor0` on some distros.
 > `sudo apt install libxcb-cursor0` if the packaged app won't show a window.
@@ -127,11 +131,13 @@ single-file format automatically.
 | File                     | Purpose                                                        |
 |--------------------------|----------------------------------------------------------------|
 | `download_manager.py`    | Headless core: range splitting, streaming, resume, combining   |
-| `download_manager_gui.py`| Windows‑style Qt GUI (entry point for the executable)          |
+| `download_manager_gui.py`| The window (entry point for the executable)                    |
+| `ui_widgets.py`          | Its look: colours, icons, segment bar, speed graph, cards      |
 | `media_downloader.py`    | yt-dlp engine for YouTube & friends (title, progress, merge)  |
 | `torrent_downloader.py`  | libtorrent engine: magnets, .torrent files/URLs, hashes       |
 | `download_store.py`      | SQLite store: persists downloads so they can resume later      |
 | `test_download_manager.py`| Self‑contained unittest suite using a local Range HTTP server |
+| `test_reliability.py`    | Misbehaving servers, interruptions, queue, safe removal        |
 | `requirements.txt`       | Python deps needed to run the source directly                  |
 | `run.sh`                 | Convenience launcher that prefers the built binary             |
 | `pyproject.toml`         | pip-installable package (`pip install .`, `download-manager`) |
@@ -152,10 +158,9 @@ launcher in your app menu, and adds the `download-manager` command to PATH.
 
 ## Automatic URL capture
 
-1. **Clipboard monitor (built in, on by default)** — copy any http(s),
-   magnet, or .torrent link anywhere and the app fills the URL box and
-   starts the download. Toggle with the *Monitor clipboard for URLs*
-   checkbox.
+1. **Clipboard monitor (built in, on by default)** — copy a link to a file,
+   a video page, a magnet or a .torrent and the app asks whether to download it.
+   Other web addresses are ignored. Toggle with *Offer copied links*.
 2. **Command-line / .desktop hook** — the app accepts one URL argument:
    `download-manager "<URL-or-magnet>"`, so any browser extension or
    script can hand links to it.

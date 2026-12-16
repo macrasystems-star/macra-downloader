@@ -16,13 +16,14 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, '..', '..'))
 
 datas = [
     (os.path.join(ROOT, 'assets', 'icon-256.png'), 'assets'),
+    (os.path.join(ROOT, 'assets', 'icons.ttf'), 'assets'),
     (os.path.join(ROOT, 'LICENSE'), '.'),
     (os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'), '.'),
     (os.path.join(ROOT, 'DISCLAIMER.txt'), '.'),
     (os.path.join(ROOT, 'PRIVACY.md'), '.'),
 ]
 binaries = []
-hiddenimports = ['download_manager', 'media_downloader',
+hiddenimports = ['download_manager', 'media_downloader', 'ui_widgets',
                  'torrent_downloader', 'download_store', 'browser_handoff', 'browser_setup', 'update_check', 'native_host']
 
 d, b, h = collect_all('yt_dlp')

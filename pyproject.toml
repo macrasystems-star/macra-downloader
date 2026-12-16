@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "download-manager"
-version = "1.5.0"
+version = "1.6.0"
 description = "Macra Downloader: free multi-threaded download manager (HTTP, video sites, torrents)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,5 +27,6 @@ download-manager = "download_manager_gui:main"
 
 [tool.setuptools]
 py-modules = ["download_manager", "download_manager_gui",
-              "media_downloader", "torrent_downloader", "download_store"]
+              "media_downloader", "torrent_downloader", "download_store",
+              "ui_widgets", "browser_handoff", "browser_setup", "native_host", "update_check"]
 

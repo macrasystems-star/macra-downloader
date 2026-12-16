@@ -12,6 +12,7 @@ required:
 import http.server
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -191,6 +192,19 @@ class DownloadManagerTestCase(unittest.TestCase):
         leftovers = [p for p in Path(self.tmpdir).iterdir()
                      if '.part' in p.name]
         self.assertEqual(leftovers, [])
+
+
+
+class ReliabilitySuite(unittest.TestCase):
+    """Runs test_reliability.py in a process of its own: its window tests need a QApplication, and other
+    test modules may already have made a plain QCoreApplication here."""
+
+    def test_reliability(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        r = subprocess.run([sys.executable, os.path.join(here, 'test_reliability.py')], cwd=here,
+                           env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'},
+                           capture_output=True, text=True, errors='replace', timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == '__main__':

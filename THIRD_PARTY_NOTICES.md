@@ -14,6 +14,7 @@ and licence texts are reproduced or linked below, as those licences require.
 | requests | HTTP client | Apache-2.0 | https://github.com/psf/requests |
 | urllib3, idna, charset-normalizer, certifi (requests deps) | HTTP / TLS support | MIT, BSD-3-Clause, MIT, MPL-2.0 | https://pypi.org/ |
 | tqdm | Progress output (command-line mode) | MIT and MPL-2.0 | https://github.com/tqdm/tqdm |
+| Font Awesome Free Solid (a subset, renamed "Macra Icons") | Icons in the window | SIL OFL 1.1 (fonts) | https://github.com/FortAwesome/Font-Awesome |
 | CPython runtime | Runs the app | PSF License | https://www.python.org/ |
 | PyInstaller bootloader | Packaging | GPL-2.0 with bootloader exception (allows any licence for the packaged app) | https://github.com/pyinstaller/pyinstaller |
 

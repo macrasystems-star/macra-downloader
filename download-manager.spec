@@ -1,10 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('assets/icon-256.png', 'assets'), ('LICENSE', '.'),
+datas = [('assets/icon-256.png', 'assets'), ('assets/icons.ttf', 'assets'), ('LICENSE', '.'),
          ('THIRD_PARTY_NOTICES.md', '.'), ('DISCLAIMER.txt', '.'), ('PRIVACY.md', '.')]
 binaries = []
-hiddenimports = ['download_manager', 'media_downloader',
+hiddenimports = ['download_manager', 'media_downloader', 'ui_widgets',
                  'torrent_downloader', 'download_store', 'browser_handoff', 'browser_setup', 'update_check', 'native_host']
 tmp_ret = collect_all('yt_dlp')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

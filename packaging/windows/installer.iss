@@ -8,7 +8,7 @@
 ; NOTE: never change AppId. Windows uses it to recognise upgrades/uninstalls.
 
 #ifndef AppVersion
-  #define AppVersion "1.5.0"
+  #define AppVersion "1.6.0"
 #endif
 #define AppName      "Macra Downloader"
 #define AppPublisher "Macra Systems"

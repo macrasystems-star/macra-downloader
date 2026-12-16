@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
@@ -97,14 +98,39 @@ def _fetch_torrent_url(url: str) -> str:
     return tmp
 
 
+_session = None
+_session_lock = threading.Lock()
+
+
+def _shared_session(lt, listen_port):
+    """One libtorrent session for every torrent: separate ones would compete for the same port."""
+    global _session
+    with _session_lock:
+        if _session is None:
+            _session = lt.session({
+                'listen_interfaces': f'0.0.0.0:{listen_port}',
+                'enable_dht': True, 'enable_lsd': True,
+                'enable_natpmp': True, 'enable_upnp': True,
+            })
+        return _session
+
+
+def set_rate_limit(rate):
+    """Download limit in bytes per second for all torrents together (0 = none)."""
+    with _session_lock:
+        if _session is not None:
+            _session.apply_settings({'download_rate_limit': max(0, int(rate or 0))})
+
+
 def download_torrent(source, dest, progress_callback=None,
                      total_callback=None, finished_callback=None,
                      cancel_check=None, timeout_metadata=180,
-                     listen_port=6881):
+                     listen_port=6881, rate=0, created_callback=None):
     """Download a torrent/magnet into *dest* via libtorrent.
 
     *source*: magnet URI, bare btih hash, local .torrent path, or
     http(s) URL of a .torrent file. Returns absolute final path.
+    *created_callback(name, path)*: once the name is known; path is None if it was already there.
     """
     lt = _require_libtorrent()
     source = (source or '').strip().strip('"').strip("'")
@@ -112,11 +138,8 @@ def download_torrent(source, dest, progress_callback=None,
     os.makedirs(dest, exist_ok=True)
     tmp_torrent = None
     try:
-        ses = lt.session({
-            'listen_interfaces': f'0.0.0.0:{listen_port}',
-            'enable_dht': True, 'enable_lsd': True,
-            'enable_natpmp': True, 'enable_upnp': True,
-        })
+        ses = _shared_session(lt, listen_port)
+        set_rate_limit(rate)
         params = None
         low = source.lower()
         if low.startswith('magnet:'):
@@ -158,6 +181,9 @@ def download_torrent(source, dest, progress_callback=None,
                 raise RuntimeError('Timed out waiting for torrent metadata.')
             time.sleep(0.5)
         name = handle.name()
+        if created_callback and name:
+            # Only data this download makes itself may be deleted with it later.
+            created_callback(name, None if os.path.exists(os.path.join(dest, name)) else os.path.join(dest, name))
         total = 0
         try:
             ti = handle.get_torrent_info()

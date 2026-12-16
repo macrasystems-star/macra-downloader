@@ -24,7 +24,8 @@ offline unit tests keep passing) even if it is missing.
 import os
 import re
 import shutil
-from urllib.parse import urlparse
+import threading
+from urllib.parse import parse_qs, urlparse
 
 #: Known media hosts (YouTube and other popular yt-dlp sites). A matching URL
 #: is routed through yt-dlp instead of the raw range downloader.
@@ -65,7 +66,7 @@ def _base_opts():
         'quiet': True,
         'no_warnings': True,
         'noplaylist': True,
-        'noprogress': False,
+        'noprogress': True,
         'retries': 3,
     }
     # YouTube needs a JavaScript runtime; yt-dlp only enables deno by default, so also offer Node.js (22+)
@@ -76,141 +77,161 @@ def _base_opts():
     return opts
 
 
-def inspect(url):
-    """Fetch page metadata (no download) and return a small info dict.
+#: Choices for video pages: key -> label.
+QUALITIES = {'best': 'Best quality', '1080': '1080p', '720': '720p', '480': '480p', '360': '360p',
+             'audio': 'Audio only'}
 
-    Returns a dict with keys: title, ext, filesize_approx, webpage_url.
-    Raises RuntimeError on failure (e.g. network / unsupported site).
-    """
-    try:
-        from yt_dlp import YoutubeDL
-    except ImportError:
-        raise RuntimeError(
-            'yt-dlp is not installed; cannot download media links.')
-    opts = dict(_base_opts())
-    opts.update({'skip_download': True, 'format': 'bestvideo+bestaudio/best'})
-    try:
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f'Cannot read media page: {exc}') from exc
 
-    # Some playlists / multi-video entries: resolve to the first entry.
-    if info.get('entries'):
-        info = (info['entries'][0] or {})
-    title = _sanitize(info.get('title'))
-    # Prefer the filename yt-dlp would write.
-    filename = (info.get('_filename') or '').strip() or ''
-    ext = os.path.splitext(filename)[1].lstrip('.') if filename else ''
-    if not ext:
-        ext = 'mp4'
-    return {
-        'title': title,
-        'ext': ext,
-        'page': info.get('webpage_url') or url,
-    }
+_titles = set()                 # dest/title of the downloads running now
+_titles_lock = threading.Lock()
 
 
 def _ffmpeg_available():
     return shutil.which('ffmpeg') is not None
 
 
-def download_media(url, dest, preferred_name, progress_callback=None,
-                   total_callback=None, finished_callback=None,
-                   cancel_check=None):
-    """Download a media page into *dest*.
+def format_for(quality, ffmpeg):
+    """yt-dlp's format selection for one of QUALITIES. Falls back to what the site has."""
+    if quality == 'audio':
+        return 'bestaudio/best'
+    cap = f'[height<={quality}]' if quality in ('1080', '720', '480', '360') else ''
+    single = f'best{cap}/best' if cap else 'best'
+    return f'bestvideo{cap}+bestaudio/{single}' if ffmpeg else single
 
-    Parameters mirror the app's existing worker interface:
-      progress_callback(n) - feeds downloaded delta bytes for smoothing
-      total_callback(n)    - tells the UI the total size once known
-      finished_callback(path) - called with the final file once complete
-      cancel_check()       - return True to abort the download
 
-    Returns the final file Path.
-    """
+def _youtube_dl():
     try:
         from yt_dlp import YoutubeDL
     except ImportError:
-        raise RuntimeError(
-            'yt-dlp is not installed; cannot download media links.')
+        raise RuntimeError('yt-dlp is not installed; cannot download media links.')
+    return YoutubeDL
 
+
+def is_playlist_url(url):
+    """'only' for a playlist page, 'part' for a video opened from a playlist, else ''."""
+    try:
+        p = urlparse(url)
+        has_list = bool(parse_qs(p.query).get('list'))
+    except ValueError:
+        return ''
+    host = (p.hostname or '').lower()
+    if not has_list or not (host == 'youtu.be' or host == 'youtube.com' or host.endswith('.youtube.com')):
+        return ''
+    return 'only' if p.path.rstrip('/') == '/playlist' else 'part'
+
+
+def list_playlist(url):
+    """(title, [(video address, video title)]) of a playlist, without opening each video."""
+    p = urlparse(url)
+    page = f'https://www.youtube.com/playlist?list={parse_qs(p.query)["list"][0]}'
+    opts = dict(_base_opts())
+    opts.update({'extract_flat': 'in_playlist', 'noplaylist': False, 'skip_download': True})
+    with _youtube_dl()(opts) as ydl:
+        info = ydl.extract_info(page, download=False) or {}
+    videos = []
+    for e in info.get('entries') or []:
+        address = (e or {}).get('url') or ''
+        if address.startswith(('https://', 'http://')):
+            videos.append((address, e.get('title') or ''))
+    return info.get('title') or 'Playlist', videos
+
+
+def download_media(url, dest, preferred_name=None, progress_callback=None, total_callback=None,
+                   cancel_check=None, quality='best', limiter=None, created_callback=None,
+                   title_callback=None):
+    """Download a media page into *dest* and return the finished file's path.
+
+      progress_callback(n)    n more bytes (video and audio are fetched one after the other)
+      total_callback(n)       the size of everything together, as soon as it is known
+      cancel_check()          return True to stop; what was fetched is kept for a later run
+      created_callback(path)  a temporary file this download writes
+      title_callback(title)   the page's title
+    """
+    YoutubeDL = _youtube_dl()
     dest = os.fspath(dest)
     os.makedirs(dest, exist_ok=True)
-
-    # Determine the output file name from page metadata so we can give the UI
-    # a sensible filename and locate the merged result afterwards.
-    try:
-        meta = inspect(url)
-        stem = preferred_name or meta['title']
-    except Exception:
-        meta = {'title': _sanitize(preferred_name), 'ext': 'mp4'}
-        stem = _sanitize(preferred_name)
-
-    use_ffmpeg = _ffmpeg_available()
-    fmt = ('bestvideo+bestaudio/best' if use_ffmpeg
-           else 'best')
-    outtmpl = os.path.join(dest, f'{_sanitize(stem)}.%(ext)s')
-
-    state = {'last_offset': 0, 'finished': []}
-
-    def _hook(d):
-        if d.get('status') in ('downloading', 'finished'):
-            total = (d.get('total_bytes')
-                     or d.get('total_bytes_estimate'))
-            if total and total_callback:
-                total_callback(int(total))
-            downloaded = int(d.get('downloaded_bytes') or 0)
-            offset = state['last_offset']
-            if downloaded > offset:
-                if progress_callback:
-                    progress_callback(downloaded - offset)
-                state['last_offset'] = downloaded
-        if d.get('status') == 'finished':
-            fname = d.get('filename')
-            if fname:
-                state['finished'].append(fname)
-        if cancel_check and cancel_check():
-            raise DownloadAborted('canceled by user')
-
+    ffmpeg = _ffmpeg_available()
     opts = dict(_base_opts())
-    opts.update({
-        'format': fmt,
-        'outtmpl': outtmpl,
-        'progress_hooks': [_hook],
-        'merge_output_format': 'mp4' if use_ffmpeg else None,
-        'noplaylist': True,
-    })
+    opts['format'] = format_for(quality, ffmpeg)
+    if quality == 'audio' and ffmpeg:
+        opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '0'}]
+    elif ffmpeg:
+        opts['merge_output_format'] = 'mp4'
 
+    seen = {}                   # file -> bytes already reported
+    totals = {}                 # file -> its size
+    state = {'expected': 0}
+    mine = None                 # the title this download has claimed
+
+    def stopped():
+        return bool(cancel_check and cancel_check())
+
+    def hook(d):
+        name = d.get('filename') or ''
+        for path in (d.get('tmpfilename'), name):
+            if path and path not in totals and created_callback:
+                created_callback(path)
+        total = d.get('total_bytes') or d.get('total_bytes_estimate')
+        if total:
+            totals[name] = int(total)
+            if total_callback:
+                total_callback(max(state['expected'], sum(totals.values())))
+        else:
+            totals.setdefault(name, 0)
+        new = int(d.get('downloaded_bytes') or 0) - seen.get(name, 0)
+        first = name not in seen            # may include what an earlier run already fetched
+        if new:
+            seen[name] = seen.get(name, 0) + new
+            if progress_callback:
+                progress_callback(new)
+            if limiter is not None and new > 0 and not first and d.get('status') == 'downloading':
+                limiter.take(new, cancel_check)
+        if stopped():
+            raise DownloadAborted('paused by user')
+
+    opts['progress_hooks'] = [hook]
     try:
+        with YoutubeDL(dict(opts, skip_download=True, progress_hooks=[])) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+        if info.get('entries'):
+            info = next((e for e in info['entries'] if e), {})
+        if stopped():
+            raise DownloadAborted('paused by user')
+        stem = _sanitize(preferred_name or info.get('title'))
+        if title_callback:
+            title_callback(stem)
+        state['expected'] = sum(int(f.get('filesize') or f.get('filesize_approx') or 0)
+                                for f in info.get('requested_formats') or [info])
+        if state['expected'] and total_callback:
+            total_callback(state['expected'])
+        with _titles_lock:
+            taken = os.path.join(dest, stem) in _titles or any(
+                os.path.exists(os.path.join(dest, stem + ext)) for ext in ('.mp4', '.mp3', '.m4a', '.webm', '.mkv'))
+            if not taken:
+                mine = os.path.join(dest, stem)
+                _titles.add(mine)
+        if taken:
+            # Another video with this title, or the same one in another quality: keep both.
+            stem = _sanitize(f"{stem[:140]} [{info.get('id') or 'copy'} {quality}]")
+        opts['outtmpl'] = os.path.join(dest, stem.replace('%', '%%') + '.%(ext)s')
         with YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except DownloadAborted:
-        raise RuntimeError('canceled by user') from None
+            result = ydl.extract_info(info.get('webpage_url') or url, download=True) or {}
     except Exception as exc:  # noqa: BLE001
+        if stopped():
+            raise DownloadAborted('paused by user') from None
         # A clear error helps a lot here (blocked page, age gate, geo, etc.)
-        msg = str(exc).strip()
-        raise RuntimeError(f'Media download failed: {msg or exc!r}') from exc
+        raise RuntimeError(f'Media download failed: {str(exc).strip() or exc!r}') from exc
+    finally:
+        with _titles_lock:
+            _titles.discard(mine)
 
-    # Locate the final merged/downloaded file.
-    candidate = os.path.join(dest, f'{_sanitize(stem)}.mp4')
-    if os.path.exists(candidate):
-        finish = candidate
-    elif state['finished']:
-        finish = state['finished'][-1]
-    else:
-        stem_base = _sanitize(stem)
-        matches = [os.path.join(dest, f)
-                   for f in os.listdir(dest)
-                   if f == stem_base or f.startswith(stem_base + '.')]
-        finish = (max(matches, key=os.path.getmtime)
-                  if matches else None)
-    if finish is None or not os.path.exists(finish):
+    if result.get('entries'):
+        result = next((e for e in result['entries'] if e), {})
+    finish = next((d['filepath'] for d in result.get('requested_downloads') or [] if d.get('filepath')), None)
+    if not finish or not os.path.exists(finish):
         raise RuntimeError('Media download finished but output file not found')
-
-    if finished_callback:
-        finished_callback(finish)
     return os.path.abspath(finish)
 
 
 class DownloadAborted(Exception):
-    """Internal marker used to cancel an in-flight yt-dlp download."""
+    """Raised inside yt-dlp's progress hook to stop it."""

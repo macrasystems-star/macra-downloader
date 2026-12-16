@@ -8,7 +8,7 @@ UTF-8 JSON. The browser only starts it for the extension IDs listed in the
 host manifest (``com.macrasystems.downloader.json``).
 
 Messages from the extension:
-    {"type": "ping"}                      -> {"ok": true, "version": "1.5.0"}
+    {"type": "ping"}                      -> {"ok": true, "version": "1.6.0"}
     {"type": "download", "url": ..., "filename": ..., "referrer": ...,
      "user_agent": ..., "cookies": [...]}  -> {"ok": true} or {"ok": false, "error": ...}
 
@@ -21,7 +21,7 @@ import sys
 
 import browser_handoff
 
-VERSION = '1.5.0'
+VERSION = '1.6.0'
 #: Browsers allow up to 1 MB from the helper and 64 MB to it; we never need more than this.
 MAX_MESSAGE = 1024 * 1024
 

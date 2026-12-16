@@ -53,8 +53,8 @@ Windows keeps this file so a reinstall keeps your history. Delete the
 
 ## Clipboard monitoring
 
-When the "Monitor clipboard for URLs" option is on, the app checks text you copy
-to see whether it is a download link, and fills it in for you. This happens only
+When the "Offer copied links" option is on, the app checks text you copy to see
+whether it is a link to a file, video or torrent, and asks whether to download it. This happens only
 on your computer, and copied text is never stored or sent anywhere unless it is a
 link the app then downloads. You can turn the option off at any time.
 

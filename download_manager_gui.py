@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
 """Macra Downloader -- desktop download manager app (PySide6/Qt).
 
-A classic desktop main window with a URL entry field, save-folder picker,
-selectable parallel-connection count (default 32), an "Add Download" button,
-and a table of downloads (name, live progress bar, transfer rate, total size,
-estimated time left, status). Downloads execute in background worker threads
-using the core logic from download_manager.py.
-
-Beyond the basics it:
-- shows a live **ETA** (estimated time left) for each active download,
-- lets you **delete a finished file** straight from the context menu,
-- **persists every download** in a SQLite database (see download_store.py) and
-  auto-resumes interrupted downloads from their leftover part files on the
-  next launch.
+The window: a link box, the list of downloads as cards (a bar that shows each connection's piece, speed,
+time left, buttons), a queue that runs a few downloads at a time, a speed limit and a speed graph.
+Downloads run in background threads: download_manager.py (files), media_downloader.py (video pages),
+torrent_downloader.py (torrents). Every download is recorded in a SQLite database (download_store.py), and
+interrupted ones continue at the next start. The look (colours, icons, drawn widgets) is in ui_widgets.py.
 
 Run directly (requires a display):
     python3 download_manager_gui.py
@@ -34,6 +27,7 @@ if __name__ == '__main__' and len(sys.argv) > 1:
         import browser_handoff
         sys.exit(browser_handoff.main())
 
+import json
 import os
 import re
 import shutil
@@ -43,16 +37,19 @@ from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QObject, QProcess, QProcessEnvironment, QTimer, Signal, Qt, QUrl,
+    QFile, QObject, QProcess, QProcessEnvironment, QTimer, Signal, Qt, QUrl,
 )
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QGridLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSpinBox,
-    QStatusBar, QStyleFactory, QTableWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from download_manager import download_file, make_session
+from download_manager import (
+    DownloadAborted, NetworkError, RateLimiter, download_file, partial_files, remove_partial,
+)
+import ui_widgets as ui
 import browser_handoff
 import browser_setup
 import update_check
@@ -62,11 +59,19 @@ from download_store import DownloadStore, RESUMABLE
 
 #: Public product identity (single place to rename the app).
 APP_NAME = 'Macra Downloader'
-APP_VERSION = '1.5.0'
+APP_VERSION = '1.6.0'
 APP_PUBLISHER = 'Macra Systems'
 APP_HOMEPAGE = 'https://macrasystems.com/downloader/'
 #: Where users get the browser extension (README section until it is in the browsers' stores).
 EXTENSION_PAGE = 'https://github.com/macrasystems-star/macra-downloader#browser-integration'
+
+#: What settings.json starts with. Cookies and links are never written there.
+DEFAULTS = {'folder': '', 'connections': 32, 'quality': 'best', 'clipboard': True, 'max_active': 3,
+            'limit_kb': 0, 'theme': 'macra', 'keep_running': True, 'notify': True, 'window': [980, 700]}
+SPEED_LIMITS = (('No limit', 0), ('128 kB/s', 128), ('256 kB/s', 256), ('512 kB/s', 512), ('1 MB/s', 1024),
+                ('2 MB/s', 2048), ('5 MB/s', 5120), ('10 MB/s', 10240))
+#: Seconds to wait before each automatic retry when the connection stays away (about 4 hours in all).
+RETRY_AFTER = (15, 30, 60, 120, 300, 600) + (900,) * 14
 
 #: Characters Windows forbids in file names (also unsafe on most filesystems).
 _UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
@@ -107,9 +112,8 @@ MIN_SAMPLE_GAP = 0.15
 #: Exponential-moving-average weight applied to a fresh speed reading. Higher
 #: values make the displayed speed follow the real speed more quickly.
 SPEED_ALPHA = 0.55
-#: Minimum seconds between redraws of the Speed / ETA cells, so they tick at a
-#: readable pace instead of flickering on every received chunk.
-DISPLAY_TICK = 0.5
+#: Seconds between progress reports to the window (many connections would flood it).
+REPORT_EVERY = 0.1
 
 
 # --------------------------------------------------------------------------
@@ -130,6 +134,8 @@ class DownloadWorker(QObject):
     finished_ok = Signal(str, str)  # (output path, filename)
     failed = Signal(str, str)    # (reason, filename)
     paused = Signal()            # worker was paused/canceled by the user
+    named = Signal(str)          # the real name, once the site tells it
+    created = Signal(str)        # an unfinished file or folder the video/torrent engine made
 
     def __init__(self, url, dest, filename, connections, headers=None, cookies=None):
         super().__init__()
@@ -147,6 +153,14 @@ class DownloadWorker(QObject):
         self._samples = deque()   # (monotonic_time, cumulative_bytes) history
         self._abs_baseline_set = False  # first _set_current() call seen?
         self.total = None
+        self._reported = 0.0      # when progress was last sent to the window
+        self.transfer = None      # download_manager.Transfer: the pieces, for the bar
+        self.transient = False    # it failed because of the connection: worth another try later
+        # set by the window before run():
+        self.limiter = None
+        self.quality = 'best'
+        self.fixed_name = False
+        self.expect_same = False
 
     def stop(self):
         with self._lock:
@@ -166,66 +180,38 @@ class DownloadWorker(QObject):
         with self._lock:
             return self._paused
 
-    def _head_size(self):
-        with make_session(self.headers, self.cookies) as s:
-            h = s.head(self.url, allow_redirects=True, timeout=15)
-            h.raise_for_status()
-            cl = h.headers.get('Content-Length')
-            return int(cl) if cl else None
-
-    def _existing_bytes(self, output):
-        """Sum of bytes already on disk in leftover part files (for resume)."""
-        total = 0
-        try:
-            for part in output.parent.glob(f'{output.name}.part*'):
-                try:
-                    total += part.stat().st_size
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        return total
-
     def run(self):
-        from download_manager import DownloadAborted
-        output = self.dest / self.filename
         try:
-            # Torrents/magnets go through the libtorrent engine.
             if _is_torrent_input(self.url):
-                self._run_torrent(output)
-                return
-            # Media sites (YouTube etc.) are handled by the yt-dlp engine.
-            if media_downloader.is_ytdlp_url(self.url):
-                self._run_media(output)
-                return
-            self.total = self._head_size()
-            # Account for any bytes already downloaded in a previous session so
-            # the gauge / ETA reflect true progress (resume support).
-            existing = self._existing_bytes(output)
-            with self._lock:
-                self._current = existing
-                self._samples.clear()
-                self._speed_smooth = 0.0
-            if existing:
-                self.progress.emit(self._current)
-            if not self._running:
-                self._emit_paused_or_canceled()
-                return
-            download_file(self.url, output, connections=self.connections,
-                          show_progress=False, progress_callback=self._progress,
-                          cancel_check=self._cancel_check,
-                          headers=self.headers, cookies=self.cookies)
-            if not self._running:
-                self._emit_paused_or_canceled()
-                return
-            self.finished_ok.emit(str(output), self.filename)
-        except DownloadAborted:
-            self._emit_paused_or_canceled()
+                final = self._run_torrent()
+            elif media_downloader.is_ytdlp_url(self.url):
+                final = self._run_media()
+            else:
+                final = self._run_file()
         except Exception as exc:  # noqa: BLE001
-            if self._was_paused() or not self._running:
+            if self._cancel_check() or isinstance(exc, (DownloadAborted, media_downloader.DownloadAborted)):
                 self._emit_paused_or_canceled()
             else:
-                self.failed.emit(repr(exc), self.filename)
+                self.transient = isinstance(exc, NetworkError)
+                self.failed.emit(str(exc) or repr(exc), self.filename)
+            return
+        self.finished_ok.emit(str(final), os.path.basename(str(final)))
+
+    def _run_file(self):
+        rename = None if self.fixed_name else _safe_filename
+
+        def started(remote, transfer):
+            self.transfer = transfer
+            self.total = remote.size
+            self._set_current(sum(transfer.done))       # including what an earlier run fetched
+            if rename and remote.name:
+                self.named.emit(rename(remote.name))
+
+        return download_file(self.url, self.dest / self.filename, connections=self.connections,
+                             show_progress=False, progress_callback=self._progress,
+                             cancel_check=self._cancel_check, headers=self.headers, cookies=self.cookies,
+                             limiter=self.limiter, start_callback=started, overwrite=False, rename=rename,
+                             expect_same=self.expect_same)
 
     def _emit_paused_or_canceled(self):
         """Distinguish Pause (resume later) from Cancel on worker teardown."""
@@ -284,79 +270,30 @@ class DownloadWorker(QObject):
         self.progress.emit(self._current)
         self.speed.emit(spd)
 
-    def _run_torrent(self, output):
-        """Download a magnet/.torrent through the libtorrent engine."""
-        if not self._running:
-            self._emit_paused_or_canceled()
-            return
-        try:
-            disp = torrent_downloader.magnet_name(self.url, self.filename)
-        except Exception:
-            disp = self.filename
-        with self._lock:
-            self.total = self.total or None
-        self.progress.emit(self._current)
+    def _run_torrent(self):
+        def created(name, path):
+            self.named.emit(name)
+            if path:
+                self.created.emit(path)
 
-        def total_cb(n):
-            self._set_total(n)
+        return torrent_downloader.download_torrent(
+            self.url, str(self.dest), progress_callback=self._set_current, total_callback=self._set_total,
+            cancel_check=self._cancel_check, rate=self.limiter.rate if self.limiter else 0,
+            created_callback=created)
 
-        def progress_cb(n):
-            if self._running:
-                self._set_current(n)
-
-        try:
-            final = torrent_downloader.download_torrent(
-                self.url, str(self.dest),
-                progress_callback=progress_cb,
-                total_callback=total_cb,
-                cancel_check=self._cancel_check)
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc) or repr(exc)
-            if self._was_paused() or 'cancel' in msg.lower():
-                self._emit_paused_or_canceled()
-            elif self._running:
-                self.failed.emit(repr(exc), disp)
-            else:
-                self._emit_paused_or_canceled()
-            return
-        if not self._running:
-            self._emit_paused_or_canceled()
-            return
-        self.finished_ok.emit(final, os.path.basename(final))
-
-    def _run_media(self, output):
-        """Download a media URL (YouTube etc.) through the yt-dlp engine."""
-        def total_cb(n):
-            self._set_total(n)
-
-        def progress_cb(n):
-            if self._running:
-                self._progress(n)
-
-        try:
-            final = media_downloader.download_media(
-                self.url, self.dest, None,          # use the real page title
-                progress_callback=progress_cb,
-                total_callback=total_cb,
-                cancel_check=self._cancel_check)
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc) or repr(exc)
-            if self._was_paused() or 'cancel' in msg.lower():
-                self._emit_paused_or_canceled()
-            elif self._running:
-                self.failed.emit(repr(exc), self.filename)
-            else:
-                self._emit_paused_or_canceled()
-            return
-        if not self._running:
-            self._emit_paused_or_canceled()
-            return
-        self.finished_ok.emit(final, os.path.basename(final))
+    def _run_media(self):
+        self._current = 0               # yt-dlp reports what is already there as well
+        return media_downloader.download_media(
+            self.url, self.dest, progress_callback=self._progress, total_callback=self._set_total,
+            cancel_check=self._cancel_check, quality=self.quality, limiter=self.limiter,
+            created_callback=self.created.emit, title_callback=self.named.emit)
 
     def _progress(self, n):
         now = time.monotonic()
         with self._lock:
-            self._current += n
+            self._current = max(0, self._current + n)
+            if n < 0:                       # started again: not a speed of minus something
+                self._samples.clear()
             # Downsample: only record a sample every MIN_SAMPLE_GAP seconds.
             if (not self._samples
                     or now - self._samples[-1][0] >= MIN_SAMPLE_GAP):
@@ -378,38 +315,54 @@ class DownloadWorker(QObject):
                         self._speed_smooth * (1.0 - SPEED_ALPHA)
                         + windowed * SPEED_ALPHA)
                     spd = self._speed_smooth
+            if now - self._reported < REPORT_EVERY and n >= 0:
+                return
+            self._reported = now
         self.progress.emit(self._current)
         self.speed.emit(spd)
 
 
 class DownloadItem:
-    """Per-download state plus the widgets shown in the table row."""
+    """One download and the card that shows it."""
 
     def __init__(self, name, url, dest, connections):
-        self.name = name
+        self.name = name                # shown; the finished file's name once complete
+        self.part_name = name           # the unfinished pieces are stored under this name
+        self.fixed_name = False         # chosen by the user or browser: the server may not change it
         self.url = url
         self.dest = Path(dest)
         self.connections = connections
+        self.quality = 'best'           # video pages only
         self.total = None
         self.downloaded = 0
         self.speed = 0.0
         self.status = 'Queued'
+        self.error = ''                 # why it failed
+        self.retries = 0                # automatic tries after the connection was lost
+        self.retry_at = 0.0             # time.monotonic() of the next one
         self.worker = None
-        self.thread = None         # background thread running worker.run()
-        self.db_id = None          # row id in the persistent download store
-        self.file_path = None      # final combined file path once complete
-        self.headers = {}          # browser hand-off: Referer / User-Agent
-        self.cookies = []          # browser hand-off: kept in memory only, never in the database
-        self.update_sha256 = None  # an app update download: its expected checksum
-        self.name_label = None
-        self.bar = None
-        self.speed_label = None
-        self.size_label = None
-        self.status_label = None
-        self.eta_label = None
-        self._last_display = 0.0   # throttle for the Speed / ETA cells
-        self._last_db_save = 0.0   # throttle for DB progress persistence
+        self.thread = None              # background thread running worker.run()
+        self.db_id = None               # row id in the persistent download store
+        self.file_path = None           # the finished file (or a torrent's folder)
+        self.files = []                 # unfinished files made by the video / torrent engines
+        self.headers = {}               # browser hand-off: Referer / User-Agent
+        self.cookies = []               # browser hand-off: kept in memory only, never in the database
+        self.signed_in = False          # it was started with a site's cookies (they are gone after a restart)
+        self.update_sha256 = None       # an app update download: its expected checksum
+        self.card = None
+        self._last_db_save = 0.0        # throttle for DB progress persistence
 
+    @property
+    def is_torrent(self):
+        return _is_torrent_input(self.url)
+
+    @property
+    def is_media(self):
+        return not self.is_torrent and media_downloader.is_ytdlp_url(self.url)
+
+    @property
+    def unfinished(self):
+        return self.status not in ('Complete', 'Missing')
 
 
 class _Bridge(QObject):
@@ -417,32 +370,44 @@ class _Bridge(QObject):
     handoff = Signal(object)           # a cleaned browser_handoff request
     update_found = Signal(object, bool)  # (update_check.fetch_latest() result, manual check)
     update_none = Signal(str)          # no update / error text (manual checks only)
+    playlist = Signal(str, object, str)  # (title, [(address, title)], quality)
+    playlist_failed = Signal(str)
 
 
 # ---------------------------------------------------------------------------
 # Main window of the download manager.
 # ---------------------------------------------------------------------------
 class DownloadWindow(QMainWindow):
-    WINDOWS_BLUE = '#0078d7'
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(880, 560)
-        self._items = []
+        self.setMinimumSize(720, 520)
+        self.settings = {**DEFAULTS, **update_check.load_settings()}
+        size = self.settings['window']
+        try:
+            self.resize(int(size[0]), int(size[1]))
+        except (TypeError, ValueError, IndexError):
+            self.resize(*DEFAULTS['window'])
+        self._items = []                # oldest first, which is also the queue's order
+        self._filter = 'all'
+        self._quitting = False
         self._default_dest = str(Path.home() / 'Downloads')
-        self._clip_enabled = True
         self._last_clip = ''
+        self.limiter = RateLimiter(self._limit_rate())
         self.store = DownloadStore()
+        self._bridge = _Bridge()
         self._build_ui()
         self._apply_style()
+        self._build_tray()
         self._restore_sessions()
         self._install_clipboard_monitor()
         # Browsers (extension helper, Macra Browser, a second launch) hand downloads to this window.
-        self._bridge = _Bridge()
         self._bridge.handoff.connect(self._on_handoff)
         self._bridge.update_found.connect(self._on_update_found)
         self._bridge.update_none.connect(self._on_update_none)
+        self._bridge.playlist.connect(self._on_playlist)
+        self._bridge.playlist_failed.connect(lambda text: self._say(text, 10000))
         self._handoff = browser_handoff.HandoffServer(self._bridge.handoff.emit)
         try:
             self._handoff.start()
@@ -451,171 +416,307 @@ class DownloadWindow(QMainWindow):
             print(f'{APP_NAME}: browser hand-off unavailable: {exc}', file=sys.stderr)
         self._update_info = None
         QTimer.singleShot(8000, lambda: self._check_updates(manual=False))
-        # Accept a URL/magnet passed on the command line (browser hook /
-        # .desktop file DropAction):  download-manager "magnet:?..." .
-        try:
-            import sys as _sys
-            for _a in _sys.argv[1:]:
-                _a = _a.strip().strip('"').strip("'")
-                if _looks_like_url(_a):
-                    self.url_edit.setText(_a)
-                    self._add_download()
-                    break
-        except Exception:
-            pass
-        # One-second tick keeps the ETA countdown live even between progress
-        # callbacks.
-        self._eta_timer = QTimer(self)
-        self._eta_timer.setInterval(1000)
-        self._eta_timer.timeout.connect(self._tick_eta)
-        self._eta_timer.start()
-        self.statusBar().showMessage('Ready')
+        # URLs / magnets / .torrent files given on the command line (.desktop file, browser hook).
+        for arg in sys.argv[1:]:
+            arg = arg.strip().strip('"').strip("'")
+            if _looks_like_url(arg):
+                self._add_download(url=arg)
+        # One tick a second: speeds, time left, the graph, and starting what is due.
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+        self._tick()
+
+    def _say(self, text, ms=5000):
+        self.statusBar().showMessage(text, ms)
+
+    def _save_setting(self, key, value):
+        self.settings[key] = value
+        stored = update_check.load_settings()   # the update check keeps its own entries in this file
+        stored[key] = value
+        update_check.save_settings(stored)
 
     # ----- UI construction ------------------------------------------------
     def _build_ui(self):
-        menubar = self.menuBar()
-
-        file_menu = menubar.addMenu('&File')
-        add_act = QAction('&Add Download...', self)
-        add_act.setShortcut('Ctrl+D')
-        add_act.triggered.connect(self._add_download)
-        file_menu.addAction(add_act)
-
-        clear_act = QAction('C&lear Finished', self)
-        clear_act.triggered.connect(self._clear_finished)
-        file_menu.addAction(clear_act)
-        file_menu.addSeparator()
-
-        exit_act = QAction('E&xit', self)
-        exit_act.setShortcut(QKeySequence.StandardKey.Quit)
-        exit_act.triggered.connect(self.close)
-        file_menu.addAction(exit_act)
-
-        help_menu = menubar.addMenu('&Help')
-        browsers_act = QAction('&Browser Integration...', self)
-        browsers_act.triggered.connect(self._browser_integration)
-        help_menu.addAction(browsers_act)
-        check_act = QAction('Check for &Updates...', self)
-        check_act.triggered.connect(lambda: self._check_updates(manual=True))
-        help_menu.addAction(check_act)
-        self.auto_update_act = QAction('Check for Updates &Automatically', self)
-        self.auto_update_act.setCheckable(True)
-        self.auto_update_act.setChecked(update_check.load_settings().get('check_updates', True) is not False)
-        self.auto_update_act.toggled.connect(self._toggle_auto_update)
-        help_menu.addAction(self.auto_update_act)
-        help_menu.addSeparator()
-        about_act = QAction('&About', self)
-        about_act.triggered.connect(self._about)
-        help_menu.addAction(about_act)
-
+        self._build_menus()
         central = QWidget()
+        central.setObjectName('root')
         self.setCentralWidget(central)
+        self.setAcceptDrops(True)
         root = QVBoxLayout(central)
-        root.setContentsMargins(12, 10, 12, 8)
+        root.setContentsMargins(14, 12, 14, 8)
         root.setSpacing(10)
 
-        # ---- form row ----
-        form = QGridLayout()
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(8)
+        # ---- header: name, total speed, graph ----
+        head = QHBoxLayout()
+        head.setSpacing(20)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        brand = QLabel('MACRA DOWNLOADER')
+        brand.setObjectName('brand')
+        self.speed_total = QLabel('0 B/s')
+        self.speed_total.setObjectName('speed')
+        self.speed_total.setMinimumWidth(190)
+        self.summary = QLabel('')
+        self.summary.setObjectName('muted')
+        for w in (brand, self.speed_total, self.summary):
+            left.addWidget(w)
+        head.addLayout(left)
+        self.graph = ui.SpeedGraph()
+        head.addWidget(self.graph, 1)
+        root.addLayout(head)
 
-        form.addWidget(QLabel('URL:'), 0, 0)
+        # ---- add a download ----
+        panel = QFrame()
+        panel.setObjectName('panel')
+        form = QVBoxLayout(panel)
+        form.setContentsMargins(12, 12, 12, 12)
+        form.setSpacing(10)
+        line = QHBoxLayout()
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText(
-            'https://example.com/file.zip  |  magnet:?xt=...  |  /path/to.torrent')
-        self.url_edit.returnPressed.connect(self._add_download)
-        form.addWidget(self.url_edit, 0, 1)
+        self.url_edit.setObjectName('url')
+        self.url_edit.setPlaceholderText('Paste links, a magnet link or a video page')
+        self.url_edit.setAccessibleName('Link to download')
+        self.url_edit.returnPressed.connect(self._add_from_box)
+        line.addWidget(self.url_edit, 1)
+        self._add_btn = QPushButton(' Add download')
+        self._add_btn.setObjectName('primary')
+        self._add_btn.setCursor(Qt.PointingHandCursor)
+        self._add_btn.clicked.connect(self._add_from_box)
+        line.addWidget(self._add_btn)
+        form.addLayout(line)
 
-        torrent_btn = QPushButton('Open Torrent...')
-        torrent_btn.setToolTip('Pick a .torrent file on this computer and start downloading it')
-        torrent_btn.clicked.connect(self._open_torrent)
-        form.addWidget(torrent_btn, 0, 2)
-
-        form.addWidget(QLabel('Save to:'), 1, 0)
-        self.dest_edit = QLineEdit(self._default_dest)
-        form.addWidget(self.dest_edit, 1, 1)
-
-        folder_btn = QPushButton('Change...')
-        folder_btn.setToolTip('Choose the folder downloads are saved to')
-        folder_btn.clicked.connect(self._browse)
-        form.addWidget(folder_btn, 1, 2)
-
-        form.addWidget(QLabel('Connections:'), 2, 0)
-        self.conn_spin = QSpinBox()
+        options = QGridLayout()
+        options.setHorizontalSpacing(8)
+        options.setVerticalSpacing(8)
+        self.dest_edit = QLineEdit(str(self.settings['folder'] or self._default_dest))
+        self.dest_edit.setAccessibleName('Folder downloads are saved to')
+        self.dest_edit.editingFinished.connect(
+            lambda: self._save_setting('folder', self.dest_edit.text().strip()))
+        self.folder_btn = QPushButton(' Change...')
+        self.folder_btn.setToolTip('Choose the folder downloads are saved to')
+        self.folder_btn.clicked.connect(self._browse)
+        self.torrent_btn = QPushButton(' Open torrent...')
+        self.torrent_btn.setToolTip('Pick a .torrent file on this computer')
+        self.torrent_btn.clicked.connect(self._open_torrent)
+        self.quality_box = ui.ComboBox()
+        for key, label in media_downloader.QUALITIES.items():
+            self.quality_box.addItem(label, key)
+        self.quality_box.setCurrentIndex(max(0, self.quality_box.findData(self.settings['quality'])))
+        self.quality_box.currentIndexChanged.connect(
+            lambda _i: self._save_setting('quality', self.quality_box.currentData()))
+        self.quality_box.setToolTip('For video pages such as YouTube. Lower quality uses less data.')
+        self.conn_spin = ui.SpinBox()
         self.conn_spin.setRange(1, 32)
-        self.conn_spin.setValue(32)
-        form.addWidget(self.conn_spin, 2, 1)
+        self.conn_spin.setValue(_as_int(self.settings['connections'], 32))
+        self.conn_spin.valueChanged.connect(lambda v: self._save_setting('connections', v))
+        self.conn_spin.setToolTip('Connections per file. Lower it if a site refuses downloads.')
+        self.clip_check = ui.CheckBox('Offer copied links')
+        self.clip_check.setToolTip('When you copy a file, video or magnet link, ask whether to download it')
+        self.clip_check.setChecked(bool(self.settings['clipboard']))
+        self.clip_check.toggled.connect(lambda on: self._save_setting('clipboard', bool(on)))
+        options.addWidget(QLabel('Save to'), 0, 0)
+        options.addWidget(self.dest_edit, 0, 1, 1, 4)
+        options.addWidget(self.folder_btn, 0, 5)
+        options.addWidget(self.torrent_btn, 0, 6)
+        options.addWidget(QLabel('Video'), 1, 0)
+        options.addWidget(self.quality_box, 1, 1)
+        options.addWidget(QLabel('Connections'), 1, 2)
+        options.addWidget(self.conn_spin, 1, 3)
+        options.addWidget(self.clip_check, 1, 5, 1, 2)
+        options.setColumnStretch(4, 1)
+        form.addLayout(options)
+        root.addWidget(panel)
 
-        self.clip_check = QCheckBox('Monitor clipboard for URLs')
-        self.clip_check.setChecked(True)
-        self.clip_check.toggled.connect(self._toggle_clip)
-        form.addWidget(self.clip_check, 2, 2)
+        # ---- a copied link: ask before downloading ----
+        self.banner = QFrame()
+        self.banner.setObjectName('banner')
+        row = QHBoxLayout(self.banner)
+        row.setContentsMargins(12, 8, 8, 8)
+        self.banner_text = ui.ElidedLabel()
+        yes, no = QPushButton('Download'), QPushButton('Ignore')
+        yes.clicked.connect(self._accept_clip)
+        no.clicked.connect(self.banner.hide)
+        row.addWidget(QLabel('Copied link:'))
+        row.addWidget(self.banner_text, 1)
+        row.addWidget(yes)
+        row.addWidget(no)
+        self.banner.hide()
+        self._clip_url = ''
+        root.addWidget(self.banner)
 
-        add_btn = QPushButton('Add Download')
-        add_btn.setDefault(True)
-        add_btn.setCursor(Qt.PointingHandCursor)
-        add_btn.clicked.connect(self._add_download)
-        self._add_btn = add_btn             # coloured in _apply_style (light or dark scheme)
-        form.addWidget(add_btn, 0, 3, 3, 1, Qt.AlignVCenter)
+        # ---- list header: filters and actions for all ----
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        group = QButtonGroup(self)
+        self.tabs = {}
+        for key in ('all', 'active', 'finished'):
+            b = QPushButton()
+            b.setObjectName('tab')
+            b.setCheckable(True)
+            b.setChecked(key == 'all')
+            b.clicked.connect(lambda _=False, k=key: self._set_filter(k))
+            group.addButton(b)
+            self.tabs[key] = b
+            bar.addWidget(b)
+        bar.addStretch(1)
+        self.pause_all_btn = QPushButton(' Pause all')
+        self.pause_all_btn.clicked.connect(self._pause_all)
+        self.resume_all_btn = QPushButton(' Resume all')
+        self.resume_all_btn.clicked.connect(self._resume_all)
+        self.clear_btn = QPushButton(' Clear finished')
+        self.clear_btn.setToolTip('Take finished downloads off the list. The files stay.')
+        self.clear_btn.clicked.connect(self._clear_finished)
+        for b in (self.pause_all_btn, self.resume_all_btn, self.clear_btn):
+            bar.addWidget(b)
+        root.addLayout(bar)
 
-        root.addLayout(form)
+        # ---- the list ----
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName('list')
+        self.cards = QVBoxLayout(holder)
+        self.cards.setContentsMargins(0, 0, 0, 0)
+        self.cards.setSpacing(8)
+        self.empty = QLabel()
+        self.empty.setObjectName('muted')
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setWordWrap(True)
+        self.empty.setMinimumHeight(140)
+        self.cards.addWidget(self.empty)
+        self.cards.addStretch(1)
+        self.scroll.setWidget(holder)
+        root.addWidget(self.scroll, 1)
 
-        # ---- table ----
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(
-            ['Name', 'Progress', 'Speed', 'Size', 'ETA', 'Status'])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setColumnWidth(0, 260)
-        self.table.setColumnWidth(1, 180)
-        self.table.setColumnWidth(2, 90)
-        self.table.setColumnWidth(3, 100)
-        self.table.setColumnWidth(4, 80)
-        self.table.setColumnWidth(5, 90)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._table_menu)
-        root.addWidget(self.table, 1)
-
-        # status bar (+ a button that appears when an update is available)
-        self.statusBar()
+        # ---- status bar: messages, queue size, speed limit, update button ----
         self.update_btn = QPushButton()
-        self.update_btn.setFlat(True)
         self.update_btn.setCursor(Qt.PointingHandCursor)
         self.update_btn.clicked.connect(self._offer_update)
         self.update_btn.hide()
-        self.statusBar().addPermanentWidget(self.update_btn)
+        self.active_spin = ui.SpinBox()
+        self.active_spin.setRange(1, 10)
+        self.active_spin.setValue(_as_int(self.settings['max_active'], 3))
+        self.active_spin.setToolTip('How many downloads run at once. The rest wait in the queue.')
+        self.active_spin.valueChanged.connect(lambda v: (self._save_setting('max_active', v), self._pump()))
+        self.limit_box = ui.ComboBox()
+        for label, kb in SPEED_LIMITS:
+            self.limit_box.addItem(label, kb)
+        if self.limit_box.findData(self.settings['limit_kb']) < 0 and _as_int(self.settings['limit_kb'], 0) > 0:
+            self.limit_box.addItem(_fmt_rate(_as_int(self.settings['limit_kb'], 0) * 1024), self.settings['limit_kb'])
+        self.limit_box.setCurrentIndex(max(0, self.limit_box.findData(self.settings['limit_kb'])))
+        self.limit_box.currentIndexChanged.connect(self._limit_changed)
+        self.limit_box.setToolTip('Speed limit for all downloads together')
+        for w in (self.update_btn, QLabel('At once'), self.active_spin, QLabel('Speed limit'), self.limit_box):
+            self.statusBar().addPermanentWidget(w)
+
+    def _build_menus(self):
+        def act(menu, text, fn, shortcut=None, checked=None):
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(shortcut)
+            if checked is None:
+                a.triggered.connect(lambda _=False: fn())
+            else:
+                a.setCheckable(True)
+                a.setChecked(checked)
+                a.toggled.connect(fn)
+            menu.addAction(a)
+            return a
+
+        m = self.menuBar().addMenu('&File')
+        act(m, '&Add Download', self._focus_box, 'Ctrl+D')
+        act(m, '&Open Torrent...', self._open_torrent, 'Ctrl+O')
+        m.addSeparator()
+        act(m, '&Pause All', self._pause_all)
+        act(m, '&Resume All', self._resume_all)
+        act(m, 'C&lear Finished', self._clear_finished)
+        m.addSeparator()
+        act(m, 'E&xit', self._quit, QKeySequence.StandardKey.Quit)
+
+        m = self.menuBar().addMenu('&View')
+        themes = QActionGroup(self)
+        for key, label in (('macra', '&Macra Dark'), ('light', '&Light'), ('desktop', 'Match the &Desktop')):
+            if key == 'desktop' and not sys.platform.startswith('linux'):
+                continue
+            a = act(m, label, lambda on, k=key: on and self._set_theme(k), checked=self.settings['theme'] == key)
+            themes.addAction(a)
+        m.addSeparator()
+        act(m, '&Keep Downloading When the Window Is Closed',
+            lambda on: self._save_setting('keep_running', bool(on)), checked=bool(self.settings['keep_running']))
+        act(m, '&Notify When a Download Finishes',
+            lambda on: self._save_setting('notify', bool(on)), checked=bool(self.settings['notify']))
+
+        m = self.menuBar().addMenu('&Help')
+        act(m, '&Browser Integration...', self._browser_integration)
+        act(m, 'Check for &Updates...', lambda: self._check_updates(manual=True))
+        self.auto_update_act = act(m, 'Check for Updates &Automatically', self._toggle_auto_update,
+                                   checked=self.settings.get('check_updates', True) is not False)
+        m.addSeparator()
+        act(m, '&About', self._about)
+
+    def _build_tray(self):
+        """An icon by the clock, where the desktop has a place for it."""
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(QApplication.windowIcon(), self)
+        self.tray.setToolTip(APP_NAME)
+        menu = QMenu(self)
+        menu.addAction('Show', self._bring_forward)
+        menu.addAction('Pause All', self._pause_all)
+        menu.addAction('Resume All', self._resume_all)
+        menu.addSeparator()
+        menu.addAction('Exit', self._quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda why: self._bring_forward() if why == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.tray.messageClicked.connect(self._bring_forward)
+        self.tray.show()
+
+    def _bring_forward(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _set_theme(self, key):
+        self._save_setting('theme', key)
+        self._apply_style()
+        for item in self._items:
+            self._refresh(item)
 
     def _apply_style(self):
-        # A dark desktop style: follow it, built from that theme's own colours. Otherwise the built-in light look.
-        colours = _theme_colours()
-        self._scheme = _dark_scheme(colours) if colours and _luma(colours['theme_bg_color']) < 0.4 else None
-        s = self._scheme
-        if s:
-            QApplication.instance().setStyle('fusion')
-            QApplication.instance().setPalette(_dark_palette(s))
-            self.setStyleSheet(_DARK_QSS.format(**s))
-            accent, hover, text = s['accent'], s['accent_hover'], s['accent_fg']
-        else:
-            for name in ('windowsvista', 'windows11', 'windows', 'fusion'):
-                if name in QStyleFactory.keys():
-                    QApplication.instance().setStyle(name)
-                    break
-            self.setStyleSheet(_WINDOWS_QSS)
-            accent, hover, text = self.WINDOWS_BLUE, '#106ebe', 'white'
-        self._add_btn.setStyleSheet(
-            'QPushButton{background:%s;color:%s;font-weight:bold;'
-            'padding:7px 18px;border:none;border-radius:3px;}'
-            'QPushButton:hover{background:%s;}' % (accent, text, hover))
+        theme = self.settings['theme']
+        colours = _theme_colours() if theme == 'desktop' else None
+        s = self._scheme = (ui.desktop_scheme(colours) if colours else
+                            dict(ui.LIGHT) if theme == 'light' else dict(ui.MACRA))
+        app = QApplication.instance()
+        app.setStyle('fusion')
+        app.setPalette(ui.palette(s))
+        app.setStyleSheet(ui.QSS.format(**s))
+        self._add_btn.setIcon(ui.icon('plus', s['accent_fg']))
+        for b, name in ((self.folder_btn, 'folder-open'), (self.torrent_btn, 'magnet'), (self.pause_all_btn, 'pause'),
+                        (self.resume_all_btn, 'play'), (self.clear_btn, 'broom')):
+            b.setIcon(ui.icon(name, s['fg'], 16, s['border']))
+        self.graph.color, self.graph.grid = s['accent'], s['border']
+        self.graph.update()
 
+    # ----- adding downloads ------------------------------------------------
+    def _focus_box(self):
+        self._bring_forward()
+        self.url_edit.setFocus()
+        self.url_edit.selectAll()
 
-    # ----- download actions ------------------------------------------------
     def _browse(self):
         start = self.dest_edit.text() or self._default_dest
         chosen = QFileDialog.getExistingDirectory(self, 'Select Download Folder', start)
         if chosen:
             self.dest_edit.setText(chosen)
+            self._save_setting('folder', chosen)
 
     def _open_torrent(self):
         """Pick a .torrent file from this computer and start downloading it straight away."""
@@ -628,93 +729,98 @@ class DownloadWindow(QMainWindow):
             return
         self._last_torrent_dir = os.path.dirname(path)
         if not _is_torrent_input(path):
-            self.statusBar().showMessage('That is not a .torrent file.', 5000)
+            self._say('That is not a .torrent file.')
             return
-        self.url_edit.setText(path)
-        self._add_download()
+        self._add_download(url=path)
 
-    # ----- clipboard URL capture -----------------------------------------
-    def _install_clipboard_monitor(self):
-        try:
-            cb = QApplication.instance().clipboard()
-            cb.dataChanged.connect(self._on_clipboard)
-        except Exception:
-            pass
-        # 1.5s poller covers managers that bypass dataChanged.
-        try:
-            self._clip_timer = QTimer(self)
-            self._clip_timer.setInterval(1500)
-            self._clip_timer.timeout.connect(self._poll_clipboard)
-            self._clip_timer.start()
-        except Exception:
-            pass
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.acceptProposedAction()
 
-    def _toggle_clip(self, on):
-        self._clip_enabled = bool(on)
+    def dropEvent(self, event):
+        data = event.mimeData()
+        links = [u.toLocalFile() or u.toString() for u in data.urls()] or data.text().split()
+        good = [u for u in links if _looks_like_url(u)]
+        if good:
+            event.acceptProposedAction()
+            self._add_many(good)
+        else:
+            self._say('There is no link in what you dropped.')
 
-    def _on_clipboard(self):
-        self._poll_clipboard()
+    def _add_from_box(self):
+        """The link box: one link, several, a magnet link, or the path of a .torrent file."""
+        text = self.url_edit.text().strip()
+        if not text:
+            self._say('Paste a link first.')
+            return
+        links = [text] if _is_torrent_input(text) else text.split()
+        links = [u if _looks_like_url(u) else _with_scheme(u) for u in links]
+        if not all(links):
+            self._say('That does not look like a link. Links start with https://, http:// or magnet:')
+            return
+        self.url_edit.clear()
+        self._add_many(links)
 
-    def _poll_clipboard(self):
-        if not getattr(self, '_clip_enabled', True):
-            return
-        try:
-            cb = QApplication.instance().clipboard()
-            text = (cb.text() or '').strip()
-        except Exception:
-            return
-        if not text or text == self._last_clip:
-            return
-        # Only react to a fresh single-line URL/magnet/torrent.
-        first = text.splitlines()[0].strip() if text else ''
-        if '\n' in text.strip() or ' ' in first.strip():
-            # Multi-line or spaced text is not a URL; remember to avoid loops.
-            self._last_clip = text
-            return
-        if len(first) > 2048:
-            self._last_clip = text
-            return
-        if not _looks_like_url(first):
-            return
-        if (self.url_edit.text().strip() == first
-                or any(i.url == first and i.status == 'Downloading'
-                       for i in self._items)):
-            self._last_clip = text
-            return
-        self._last_clip = text
-        self.url_edit.setText(first)
-        self.statusBar().showMessage('URL captured from clipboard.', 3000)
-        # Auto-start only when the window is visible & clipboard option on.
-        if self.isVisible():
-            self._add_download()
+    def _add_many(self, links):
+        links = list(dict.fromkeys(links))
+        if len(links) == 1:
+            kind = media_downloader.is_playlist_url(links[0])
+            if kind == 'part':
+                box = QMessageBox(self)
+                box.setWindowTitle('Playlist')
+                box.setText('This video is part of a playlist. What do you want to download?')
+                one = box.addButton('Only this video', QMessageBox.AcceptRole)
+                whole = box.addButton('Whole playlist', QMessageBox.ActionRole)
+                box.addButton(QMessageBox.Cancel)
+                box.exec()
+                if box.clickedButton() is whole:
+                    kind = 'only'
+                elif box.clickedButton() is not one:
+                    return
+            if kind == 'only':
+                self._read_playlist(links[0])
+                return
+        added = [item for item in (self._add_download(url=u) for u in links) if item is not None]
+        if len(links) > 1:
+            self._say(f'Added {len(added)} of {len(links)} links.')
 
-    def _add_download(self, *_signal_args, url=None, headers=None, cookies=None, filename=None):
-        """Start a download: from the URL box, or *url* (with what a browser sent along).
-        Returns the new DownloadItem, or None."""
-        from_box = url is None
-        if from_box:
-            url = self.url_edit.text().strip()
-        # Also accept a dropped .torrent file path pasted with file:// prefix.
-        if url.startswith('file://'):
+    def _read_playlist(self, url):
+        self._say('Reading the playlist...', 60000)
+        quality = self.quality_box.currentData()
+
+        def work():
             try:
-                from urllib.parse import unquote as _uq
-                from urllib.request import url2pathname as _u2p
-                url = _u2p(_uq(url[7:]))
-                if from_box:
-                    self.url_edit.setText(url)
-            except Exception:
-                pass
-        if not url:
-            self.statusBar().showMessage('Enter a URL to download.', 3000)
-            return
-        dest = self.dest_edit.text().strip() or self._default_dest
-        dest_path = Path(dest)
-        try:
-            dest_path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self.statusBar().showMessage(f'Cannot create folder: {exc}', 5000)
-            return
+                title, videos = media_downloader.list_playlist(url)
+                self._bridge.playlist.emit(title, videos, quality)
+            except Exception as exc:  # noqa: BLE001
+                self._bridge.playlist_failed.emit(f'Could not read the playlist: {exc}')
+        threading.Thread(target=work, daemon=True).start()
 
+    def _on_playlist(self, title, videos, quality):
+        self.statusBar().clearMessage()
+        if not videos:
+            self._say('That playlist is empty or private.')
+            return
+        folder = Path(self._dest()) / _safe_filename(title, 'Playlist')
+        label = media_downloader.QUALITIES.get(quality, quality)
+        if QMessageBox.question(self, 'Playlist', f'Download all {len(videos)} videos from "{title}"?\n\n'
+                                f'{label}, saved in {folder}') != QMessageBox.Yes:
+            return
+        for address, name in videos:
+            self._add_download(url=address, dest=folder, quality=quality, show_name=name)
+        self._say(f'Added {len(videos)} videos.')
+
+    def _dest(self):
+        return os.path.expanduser(self.dest_edit.text().strip()) or self._default_dest
+
+    def _add_download(self, *_signal_args, url, headers=None, cookies=None, filename=None,
+                      dest=None, quality=None, show_name=None):
+        """Put *url* in the queue (with what a browser sent along). Returns the new DownloadItem, or None."""
+        if url.startswith('file://'):
+            from urllib.parse import unquote
+            from urllib.request import url2pathname
+            url = url2pathname(unquote(url[7:]))
+        dest_path = Path(dest or self._dest())
         # A browser may send the name it chose (Content-Disposition, "Save as"), even a full path.
         stem = None
         if filename and not _is_torrent_input(url):
@@ -722,461 +828,487 @@ class DownloadWindow(QMainWindow):
             if chosen.is_absolute() and chosen.parent.is_dir():
                 dest_path = chosen.parent
             stem = _safe_filename(chosen.name)
-        name = self._unique_name(url, dest_path, stem)
+        quality = quality or self.quality_box.currentData() or 'best'
+        for other in self._items:
+            if (other.url == url and other.unfinished and other.dest == dest_path
+                    and (not other.is_media or other.quality == quality)):
+                if cookies:                     # started again from the browser: use the fresh sign-in
+                    other.headers, other.cookies, other.signed_in = dict(headers or {}), list(cookies), True
+                if other.status != 'Downloading':
+                    self._resume_item(other)
+                self._say(f'{other.name} is already in the list.')
+                return other
         try:
-            conns = int(self.conn_spin.value())
-        except Exception:
-            conns = 32
-        item = DownloadItem(name, url, dest_path, conns)
+            dest_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._say(f'Cannot create the folder: {exc}')
+            return None
+        item = DownloadItem(self._unique_name(url, dest_path, stem), url, dest_path, self.conn_spin.value())
+        item.fixed_name = stem is not None
+        item.quality = quality
         item.headers = dict(headers or {})
         item.cookies = list(cookies or [])
+        item.signed_in = bool(item.cookies)
+        if show_name:
+            item.name = show_name
         try:
-            item.db_id = self.store.insert(
-                url, dest_path, name, conns, status='Queued')
-        except Exception:
+            item.db_id = self.store.insert(url, dest_path, item.name, item.connections, status='Queued')
+            self.store.update(item.db_id, quality=quality, signed_in=int(item.signed_in),
+                              fixed_name=int(item.fixed_name), part_name=item.part_name)
+        except Exception:  # noqa: BLE001
             item.db_id = None  # non-fatal: in-memory mode if DB fails
         self._items.append(item)
-        self._make_row(item)
-        if from_box:
-            self.url_edit.clear()
-        self._launch_worker(item)
+        self._make_card(item)
+        self._refresh(item)
+        self._pump()
+        self._update_summary()
         return item
 
     def _unique_name(self, url, dest, stem=None):
-        # Torrents resolve their real name from metadata; use a display name.
+        """A name nothing else uses: no file, no unfinished pieces, no other download in the list."""
         if _is_torrent_input(url):
-            base = torrent_downloader.magnet_name(url)
-            cand = Path(dest) / base
-            if not cand.exists():
-                return base
-            i = 1
-            while (Path(dest) / f'{base} ({i})').exists():
-                i += 1
-            return f'{base} ({i})'
-        if not stem:
-            base = url.split('?', 1)[0].rstrip('/')
-            stem = _safe_filename(os.path.basename(base))
-        cand = Path(dest) / stem
-        if not cand.exists():
-            return stem
+            return torrent_downloader.magnet_name(url)  # the torrent itself decides its real name
+        stem = stem or _safe_filename(os.path.basename(url.split('?', 1)[0].rstrip('/')))
+        taken = {i.part_name for i in self._items if i.unfinished and i.dest == Path(dest)}
         root, ext = os.path.splitext(stem)
-        i = 1
-        while (Path(dest) / f'{root} ({i}){ext}').exists():
+        i, name = 1, stem
+        while name in taken or (Path(dest) / name).exists() or partial_files(Path(dest) / name):
+            name = f'{root} ({i}){ext}'
             i += 1
-        return f'{root} ({i}){ext}'
+        return name
 
-    def _make_row(self, item):
-        row = self.table.rowCount()
-        self.table.insertRow(row)
+    # ----- copied links ----------------------------------------------------
+    def _install_clipboard_monitor(self):
+        clipboard = QApplication.clipboard()
+        self._last_clip = (clipboard.text() or '').strip()      # copied before the app opened: not for us
+        clipboard.dataChanged.connect(self._poll_clipboard)
+        # A slow poll covers clipboard managers that do not announce changes.
+        self._clip_timer = QTimer(self)
+        self._clip_timer.setInterval(1500)
+        self._clip_timer.timeout.connect(self._poll_clipboard)
+        self._clip_timer.start()
 
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setValue(0)
-        bar.setFormat('')
-        bar.setTextVisible(False)
-        self.table.setCellWidget(row, 0, self._cell(item.name, item.url))
-        self.table.setCellWidget(row, 1, bar)
-        self.table.setCellWidget(row, 2, QLabel('0 B/s'))
-        self.table.setCellWidget(row, 3, QLabel('--'))
-        self.table.setCellWidget(row, 4, QLabel('--'))
-        self.table.setCellWidget(row, 5, QLabel('Queued'))
-        item.name_label = self.table.cellWidget(row, 0)
-        item.bar = bar
-        item.speed_label = self.table.cellWidget(row, 2)
-        item.size_label = self.table.cellWidget(row, 3)
-        item.eta_label = self.table.cellWidget(row, 4)
-        item.status_label = self.table.cellWidget(row, 5)
+    def _poll_clipboard(self):
+        if not self.clip_check.isChecked():
+            return
+        text = (QApplication.clipboard().text() or '').strip()
+        if not text or text == self._last_clip:
+            return
+        self._last_clip = text
+        if not _is_file_link(text) or any(i.url == text for i in self._items) or self.url_edit.text().strip() == text:
+            return
+        self._clip_url = text
+        self.banner_text.setText(text)
+        self.banner.show()
 
-    def _cell(self, name, url):
-        lab = QLabel(name)
-        lab.setToolTip(url)
-        lab.setCursor(Qt.PointingHandCursor)
-        return lab
+    def _accept_clip(self):
+        self.banner.hide()
+        if self._clip_url:
+            self._add_many([self._clip_url])
+
+    # ----- the queue ---------------------------------------------------------
+    def _pump(self):
+        """Start waiting downloads, oldest first, while there is room."""
+        if self._quitting:
+            return
+        room = self.active_spin.value() - sum(1 for i in self._items if i.status == 'Downloading')
+        now = time.monotonic()
+        for item in self._items:
+            if room <= 0:
+                break
+            if item.status == 'Queued' and item.retry_at <= now:
+                self._launch_worker(item)
+                room -= 1
 
     def _launch_worker(self, item):
-        worker = DownloadWorker(item.url, item.dest, item.name, item.connections,
-                                item.headers, item.cookies)
-        # Resume from already-downloaded bytes shown in the row (DB value).
-        try:
-            worker._current = int(item.downloaded or 0)
-        except Exception:
-            pass
+        worker = DownloadWorker(item.url, item.dest, item.part_name, item.connections, item.headers, item.cookies)
+        worker.limiter = self.limiter
+        worker.quality = item.quality
+        worker.fixed_name = item.fixed_name
+        worker.expect_same = item.signed_in and not item.cookies
+        worker._current = int(item.downloaded or 0)
         item.worker = worker
-        item.status = 'Downloading'
         item.speed = 0.0
+        item.error = ''
+        self._set_status(item, 'Downloading')
+
+        def from_worker(handler):
+            # A paused or removed download's old worker may still report: ignore it.
+            return lambda *args: handler(item, *args) if item.worker is worker else None
+        worker.progress.connect(from_worker(self._on_progress))
+        worker.speed.connect(from_worker(self._on_speed))
+        worker.finished_ok.connect(from_worker(self._on_finished))
+        worker.failed.connect(from_worker(self._on_failed))
+        worker.paused.connect(from_worker(self._on_paused))
+        worker.named.connect(from_worker(self._on_named))
+        worker.created.connect(from_worker(self._on_created))
+        item.thread = threading.Thread(target=worker.run, daemon=True)
+        item.thread.start()
+
+    def _store(self, item, **fields):
         if item.db_id is not None:
             try:
-                self.store.update(item.db_id, status='Downloading',
-                                  downloaded=item.downloaded,
-                                  total=item.total)
-            except Exception:
+                self.store.update(item.db_id, **fields)
+            except Exception:  # noqa: BLE001 - the list keeps working without the database
                 pass
+
+    def _set_status(self, item, status):
+        item.status = status
+        self._store(item, status=status, downloaded=int(item.downloaded or 0), total=item.total)
         self._refresh(item)
-        worker.progress.connect(lambda b, it=item: self._on_progress(it, b))
-        worker.speed.connect(lambda s, it=item: self._on_speed(it, s))
-        worker.finished_ok.connect(
-            lambda p, n, it=item: self._on_finished(it, p, n))
-        worker.failed.connect(lambda r, n, it=item: self._on_failed(it, r, n))
-        worker.paused.connect(lambda it=item: self._on_paused(it))
-        thread = threading.Thread(target=worker.run, daemon=True)
-        item.thread = thread
-        thread.start()
 
-
-    # ----- progress / status updates ---------------------------------------
+    # ----- reports from the workers -----------------------------------------
     def _on_progress(self, item, total_bytes):
-        item.downloaded = max(item.downloaded, total_bytes)
-        if item.worker is not None and item.worker.total:
-            item.total = item.worker.total
-        # Persist progress periodically (max ~every 2s) so pause/restart and
-        # crash all resume from close to the real byte count.
+        item.downloaded = total_bytes
+        item.total = item.worker.total or item.total
+        # Persist now and then, so the list is about right even after a crash.
         now = time.monotonic()
-        if item.db_id is not None and now - item._last_db_save >= 2.0:
+        if now - item._last_db_save >= 2.0:
             item._last_db_save = now
-            try:
-                self.store.update(item.db_id, downloaded=item.downloaded,
-                                  total=item.total)
-            except Exception:
-                pass
+            self._store(item, downloaded=item.downloaded, total=item.total)
         self._refresh(item)
 
     def _on_speed(self, item, spd):
         item.speed = spd
+        if spd > 0:
+            item.retries = 0
 
-    def _on_finished(self, item, path, name):
-        item.status = 'Complete'
-        item.file_path = Path(path)
-        # For media downloads the real file name (from the page title) may
-        # differ from the URL-derived name we started with: reflect it.
-        item.name = item.file_path.name
-        if item.name_label is not None:
-            item.name_label.setText(item.name)
-        if item.worker is not None and item.worker.total:
-            item.downloaded = item.worker.total
-        if item.db_id is not None:
-            self.store.update(item.db_id, status='Complete',
-                              total=item.downloaded, downloaded=item.downloaded)
+    def _on_named(self, item, name):
+        item.name = name
+        self._store(item, filename=name)
         self._refresh(item)
-        self.statusBar().showMessage(f'Finished: {name}', 5000)
+
+    def _on_created(self, item, path):
+        if path not in item.files:
+            item.files.append(path)
+            self._store(item, files=json.dumps(item.files))
+
+    def _on_finished(self, item, path, _name):
+        item.file_path = Path(path)
+        item.name = item.file_path.name
+        item.dest = item.file_path.parent
+        item.files = []
+        item.speed = 0.0
+        item.downloaded = item.total = _path_size(item.file_path) or item.worker.total or item.downloaded
+        item.worker = None
+        self._store(item, filename=item.name, dest=str(item.dest), files=None)
+        self._set_status(item, 'Complete')
+        self._say(f'Finished: {item.name}')
+        self._pump()
+        self._update_summary()
         if item.update_sha256:
             self._run_update_installer(item)
             return
         if _open_in_package_installer(item.file_path):
-            self.statusBar().showMessage(f'Finished: {name}. Opening the installer...', 8000)
+            self._say(f'Finished: {item.name}. Opening the installer...', 8000)
+        elif self.tray is not None and self.settings['notify'] and not self.isActiveWindow():
+            self.tray.showMessage('Download finished', item.name, QSystemTrayIcon.MessageIcon.Information, 6000)
 
-    def _on_failed(self, item, reason, name):
-        # A pause arrives via the dedicated paused signal; anything landing
-        # here with a cancel-flavoured reason from an older worker is also
-        # treated as a pause so the row stays resumable.
-        low = (reason or '').lower()
-        if 'cancel' in low or 'paus' in low:
-            self._on_paused(item)
-            return
-        item.status = 'Failed'
+    def _on_failed(self, item, reason, _name):
+        transient = item.worker.transient
+        item.worker = None
         item.speed = 0.0
-        if item.db_id is not None and item.worker is not None:
-            self.store.update(item.db_id, status='Failed',
-                              total=item.worker.total,
-                              downloaded=item.downloaded)
-        self._refresh(item)
-        self.statusBar().showMessage(f'Failed: {name} ({reason})', 8000)
+        item.error = reason
+        if transient and item.retries < len(RETRY_AFTER):
+            item.retry_at = time.monotonic() + RETRY_AFTER[item.retries]
+            item.retries += 1
+            self._set_status(item, 'Queued')
+        else:
+            self._set_status(item, 'Failed')
+            self._say(f'Failed: {item.name}. {reason}', 10000)
+            if self.tray is not None and self.settings['notify'] and not self.isActiveWindow():
+                self.tray.showMessage('Download failed', f'{item.name}\n{reason}',
+                                      QSystemTrayIcon.MessageIcon.Warning, 8000)
+        self._pump()
+        self._update_summary()
 
     def _on_paused(self, item):
-        item.status = 'Paused'
+        item.worker = None
         item.speed = 0.0
-        if item.db_id is not None:
-            try:
-                total = item.worker.total if item.worker is not None else item.total
-                self.store.update(item.db_id, status='Paused',
-                                  total=total, downloaded=item.downloaded)
-            except Exception:
-                pass
-        self._refresh(item)
-        self.statusBar().showMessage(f'Paused: {item.name}', 3000)
+        self._set_status(item, 'Paused')
+        self._pump()
+        self._update_summary()
 
+    # ----- pause, resume, remove ----------------------------------------------
     def _pause_item(self, item):
         if item.worker is not None and item.status == 'Downloading':
             item.worker.pause()
-            self.statusBar().showMessage(f'Pausing: {item.name}...', 3000)
+            self._say(f'Pausing {item.name}...', 3000)
+        elif item.status == 'Queued':
+            self._set_status(item, 'Paused')
 
     def _resume_item(self, item):
-        if item.status in ('Paused', 'Canceled', 'Failed', 'Queued', 'Pending'):
-            self.statusBar().showMessage(f'Resuming: {item.name}...', 3000)
-            self._launch_worker(item)
+        if item.status in ('Downloading', 'Complete'):
+            return
+        if item.status == 'Missing':            # the finished file is gone: fetch it again from the start
+            item.downloaded, item.file_path = 0, None
+            item.part_name = self._unique_name(item.url, item.dest, item.part_name)
+            self._store(item, part_name=item.part_name)
+        item.retries, item.retry_at, item.error = 0, 0.0, ''
+        self._set_status(item, 'Queued')
+        self._pump()
 
-    def _tick_eta(self):
-        """Second ticker: keep ETA countdowns live for active downloads."""
+    def _pause_all(self):
         for item in self._items:
-            if item.status == 'Downloading':
-                self._refresh(item)
-
-    def _restore_sessions(self):
-        """Reload every record from the download database.
-
-        The full queue is shown on every launch (queue, active, complete,
-        failed, paused, canceled). Only genuinely interrupted rows
-        (Queued/Pending/Downloading/Failed from a crash or kill) auto-resume;
-        rows the user explicitly Paused/Canceled stay put with their progress
-        so they can be resumed on demand. Completed rows are verified against
-        the file on disk (missing files show as 'Missing').
-        """
-        try:
-            records = self.store.all()
-        except Exception:
-            return
-        for rec in records:
-            item = DownloadItem(rec['filename'], rec['url'], rec['dest'],
-                                rec['connections'] or 32)
-            item.db_id = rec['id']
-            item.total = rec['total']
-            item.downloaded = rec['downloaded'] or 0
-            item.file_path = Path(rec['dest']) / rec['filename']
-            self._items.append(item)
-            self._make_row(item)
-            status = rec['status'] or 'Queued'
-            if status in RESUMABLE:
-                self._refresh(item)
-                self._launch_worker(item)
-            elif status in ('Paused', 'Canceled'):
-                item.status = status
-                self._refresh(item)
-            else:
-                item.status = 'Complete'
-                if not item.file_path.exists():
-                    item.status = 'Missing'
-                    if item.db_id is not None:
-                        try:
-                            self.store.update(item.db_id, status='Missing')
-                        except Exception:
-                            pass
-                self._refresh(item)
-
-    def _refresh(self, item):
-        total = item.total
-        done = item.downloaded
-        if total:
-            pct = min(100, round(done * 100.0 / total))
-        else:
-            pct = -1  # unknown total
-
-        if item.bar is not None:
-            if pct >= 0:
-                item.bar.setRange(0, 100)
-                item.bar.setValue(pct)
-                item.bar.setFormat(f'{pct}%')
-                item.bar.setTextVisible(True)
-            elif item.status == 'Downloading':
-                # The Qt "busy" marquee (range 0-0) animates on its own
-                # timer regardless of app state, so it must only be shown
-                # while a download is actually active -- otherwise a
-                # Paused/Queued row with an unknown size looks like it is
-                # still searching/working.
-                item.bar.setRange(0, 0)
-                item.bar.setFormat('')
-                item.bar.setTextVisible(False)
-            else:
-                item.bar.setRange(0, 1)
-                item.bar.setValue(0)
-                item.bar.setFormat(item.status)
-                item.bar.setTextVisible(True)
-
-        # Speed and ETA are smoothed in the worker; also throttle their redraw
-        # so the numbers tick ~once per second instead of on every chunk.
-        # While throttled we keep the last drawn value (no blank flash).
-        now = time.monotonic()
-        is_dl = item.status == 'Downloading'
-        can_show = is_dl and now - item._last_display >= DISPLAY_TICK
-        if can_show:
-            item._last_display = now
-        if item.speed_label is not None:
-            if can_show:
-                item.speed_label.setText(_fmt_rate(item.speed))
-            elif not is_dl:
-                item.speed_label.setText('')
-        if item.size_label is not None:
-            item.size_label.setText(
-                _fmt_size(done) if not total
-                else f'{_fmt_size(done)} / {_fmt_size(total)}')
-        if item.eta_label is not None:
-            if can_show:
-                item.eta_label.setText(_fmt_eta(_eta_seconds(item)))
-            elif not is_dl:
-                item.eta_label.setText('--')
-        if item.status_label is not None:
-            item.status_label.setText(item.status)
-            s = getattr(self, '_scheme', None)
-            if s:                               # brighter variants that read well on a dark background
-                color = {'Downloading': s['accent_text'], 'Complete': '#4cc38a',
-                         'Failed': '#ff6b6b', 'Canceled': s['muted'],
-                         'Paused': '#ffb454', 'Missing': s['muted'],
-                         'Queued': s['muted'], 'Pending': s['muted']}.get(
-                             item.status, s['fg'])
-            else:
-                color = {'Downloading': '#106ebe', 'Complete': '#1a7f37',
-                         'Failed': '#c0392b', 'Canceled': '#8a8a8a',
-                         'Paused': '#b26a00', 'Missing': '#8a8a8a',
-                         'Queued': '#666666', 'Pending': '#666666'}.get(
-                             item.status, '#333')
-            item.status_label.setStyleSheet(f'color:{color};')
-
-    def _table_menu(self, pos):
-        row = self.table.rowAt(pos.y())
-        if row < 0 or row >= len(self._items):
-            return
-        item = self._items[row]
-        menu = QMenu(self)
-        pause_act = resume_act = retry_act = None
-        cancel = delete_file = None
-        if item.status == 'Downloading':
-            pause_act = menu.addAction('Pause')
-            cancel = menu.addAction('Cancel Download')
-        elif item.status in ('Paused', 'Queued', 'Pending'):
-            resume_act = menu.addAction('Resume')
-        elif item.status in ('Failed', 'Canceled', 'Missing'):
-            retry_act = menu.addAction('Retry')
-        if item.file_path is not None and item.file_path.exists():
-            delete_file = menu.addAction('Delete File')
-        menu.addSeparator()
-        remove_act = menu.addAction('Remove Download')
-        has_file = item.file_path is not None and item.file_path.exists()
-        open_folder = menu.addAction('Show in Folder' if has_file else 'Open Folder')
-        chosen = menu.exec_(self.table.viewport().mapToGlobal(pos))
-        if chosen is None:
-            return
-        if chosen is pause_act:
+            if item.status == 'Queued':         # first, so that none of them takes a freed place
+                self._set_status(item, 'Paused')
+        for item in self._items:
             self._pause_item(item)
-        elif chosen is resume_act or chosen is retry_act:
-            self._resume_item(item)
-        elif chosen is cancel and item.worker is not None:
-            item.worker.stop()
-            item.status = 'Canceled'
-            item.speed = 0.0
-            if item.db_id is not None:
-                try:
-                    self.store.update(item.db_id, status='Canceled',
-                                      downloaded=item.downloaded,
-                                      total=(item.worker.total
-                                             if item.worker else item.total))
-                except Exception:
-                    pass
-            self._refresh(item)
-            self.statusBar().showMessage(f'Canceled: {item.name}', 3000)
-        elif chosen is delete_file:
-            self._delete_file(item)
-        elif chosen is remove_act:
-            self._remove_download(item)
-        elif chosen is open_folder:
-            _show_in_folder(item.file_path if has_file else None, item.dest, self)
+        self._update_summary()
+
+    def _resume_all(self):
+        for item in list(self._items):
+            if item.status in ('Paused', 'Failed', 'Canceled'):
+                self._resume_item(item)
+        self._update_summary()
 
     def _remove_download(self, item):
-        """Stop the download (if active) and remove it completely.
-
-        Unlike Cancel (which keeps the row so it can be retried later) this
-        drops the row and its database record for good, and deletes
-        whatever has already been written to disk -- leftover ``.partN``
-        pieces included -- so a download never has to finish before it can
-        be removed.
-        """
-        still_running = item.status == 'Downloading'
-        verb = 'Stop and remove' if still_running else 'Remove'
-        ret = QMessageBox.question(
-            self, 'Remove Download',
-            f'{verb} "{item.name}"?\n\n'
-            'Any data already downloaded (including partial pieces) will '
-            'be deleted.',
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ret != QMessageBox.Yes:
+        """Take a download off the list. A finished file stays; unfinished pieces are deleted."""
+        if item.unfinished and (item.downloaded or item.files):
+            if QMessageBox.question(
+                    self, 'Remove Download', f'Stop and remove "{item.name}"?\n\nThe unfinished part will be deleted.',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if item not in self._items:             # it ended while the question was open
             return
-        worker = item.worker
-        thread = item.thread
+        worker, item.worker = item.worker, None
         if worker is not None:
             worker.stop()
+        if item.unfinished:
+            output = None if (item.is_torrent or item.is_media) else item.dest / item.part_name
+            threading.Thread(target=self._cleanup_download_files,
+                             args=(item.thread, output, list(item.files)), daemon=True).start()
+        self._drop(item)
+        self._pump()
+
+    @staticmethod
+    def _cleanup_download_files(thread, output, files):
+        """Delete what an unfinished download left behind, and nothing else: the engine's own pieces of
+        *output*, and *files* that the video or torrent engine said it created."""
+        if thread is not None:
+            thread.join(timeout=90)             # it must have let go of its files first
+        if output is not None:
+            remove_partial(output)
+        for name in files:
+            for path in (Path(name), Path(f'{name}.ytdl')):
+                try:
+                    if path.is_dir() and not path.is_symlink():
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        path.unlink()
+                except OSError:
+                    pass
+
+    def _delete_file(self, item):
+        """Move the finished file to the trash and take it off the list."""
+        path = item.file_path
+        if path is None or not path.exists():
+            self._say('The file is no longer there.')
+            return
+        if QMessageBox.question(self, 'Delete File', f'Move "{path.name}" to the trash?\n\n{path}',
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        done = QFile.moveToTrash(str(path))
+        if not (done[0] if isinstance(done, tuple) else done):
+            if QMessageBox.question(
+                    self, 'Delete File', f'"{path.name}" cannot be moved to the trash. Delete it for good?',
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            try:
+                shutil.rmtree(path) if path.is_dir() else path.unlink()
+            except OSError as exc:
+                self._say(f'Cannot delete: {exc}')
+                return
+        self._drop(item)
+        self._say(f'Deleted: {item.name}')
+
+    def _drop(self, item):
+        """Forget a download: its card and its database record."""
         if item.db_id is not None:
             try:
                 self.store.delete(item.db_id)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
-        dest = item.dest
-        name = item.name
-        file_path = item.file_path
-        self._remove_row(item)
-        self.statusBar().showMessage(f'Removing: {name}...', 3000)
-        threading.Thread(
-            target=self._cleanup_download_files,
-            args=(thread, dest, name, file_path), daemon=True).start()
-
-    @staticmethod
-    def _cleanup_download_files(thread, dest, name, file_path):
-        """Background cleanup for a removed download.
-
-        Waits for the worker thread to actually exit (so it has let go of
-        any part file it had open) before deleting the final file (if any)
-        plus every leftover file in *dest* whose name matches or is
-        prefixed by the download's display name -- e.g. the
-        ``name.part0``, ``name.part1``, ... pieces left by the range
-        downloader, or a partially-written single-stream file.
-        """
-        if thread is not None:
-            thread.join(timeout=5)
-        targets = set()
-        if file_path is not None:
-            targets.add(Path(file_path))
-        try:
-            dest = Path(dest)
-            for entry in dest.iterdir():
-                if entry.name == name or entry.name.startswith(f'{name}.'):
-                    targets.add(entry)
-        except OSError:
-            pass
-        for path in targets:
-            try:
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
-                elif path.exists():
-                    path.unlink()
-            except OSError:
-                pass
-
-    def _delete_file(self, item):
-        """Ask for confirmation, delete the finished file, and drop the row."""
-        path = item.file_path
-        if path is None or not path.exists():
-            self.statusBar().showMessage('File not found.', 3000)
-            return
-        ret = QMessageBox.question(
-            self, 'Delete File',
-            f'Delete "{path.name}" from disk?\n\n{path}',
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ret != QMessageBox.Yes:
-            return
-        try:
-            os.remove(path)
-        except OSError as exc:
-            self.statusBar().showMessage(f'Cannot delete: {exc}', 5000)
-            return
-        if item.db_id is not None:
-            self.store.delete(item.db_id)
-        self._remove_row(item)
-        self.statusBar().showMessage(f'Deleted: {item.name}', 4000)
-
-    def _remove_row(self, item):
-        try:
-            idx = self._items.index(item)
-        except ValueError:
-            return
-        self.table.removeRow(idx)
-        del self._items[idx]
+        self._items.remove(item)
+        self.cards.removeWidget(item.card)
+        item.card.deleteLater()
+        self._update_summary()
 
     def _clear_finished(self):
-        # "Clear finished" only hides Completed rows from the table; their DB
-        # records are kept so history survives a restart. Use Delete File /
-        # Remove to drop a record permanently.
-        keep = [i for i in self._items if i.status in ('Queued', 'Downloading')]
-        rows_to_remove = [i for i, it in enumerate(self._items)
-                          if it not in keep]
-        for r in sorted(rows_to_remove, reverse=True):
-            self.table.removeRow(r)
-            del self._items[r]
+        for item in [i for i in self._items if not i.unfinished]:
+            self._drop(item)
+
+    # ----- restoring the list -----------------------------------------------------
+    def _restore_sessions(self):
+        """Reload the list. What was interrupted (or failed) goes back in the queue; what the user paused
+        stays paused; finished files that are gone are marked Missing."""
+        try:
+            records = self.store.all()
+        except Exception:  # noqa: BLE001
+            return
+        for rec in records:
+            item = DownloadItem(rec['filename'], rec['url'], rec['dest'], rec['connections'] or 32)
+            item.db_id = rec['id']
+            item.part_name = rec['part_name'] or rec['filename']
+            item.quality = rec['quality'] or 'best'
+            item.signed_in, item.fixed_name = bool(rec['signed_in']), bool(rec['fixed_name'])
+            item.total, item.downloaded = rec['total'], rec['downloaded'] or 0
+            try:
+                item.files = [f for f in json.loads(rec['files'] or '[]') if isinstance(f, str)]
+            except ValueError:
+                item.files = []
+            status = rec['status'] or 'Queued'
+            if status in RESUMABLE:
+                item.status = 'Queued'
+            elif status in ('Paused', 'Canceled'):
+                item.status = 'Paused'
+            else:
+                item.file_path = item.dest / rec['filename']
+                item.status = 'Complete' if item.file_path.exists() else 'Missing'
+            self._items.append(item)
+            self._make_card(item)
+            self._refresh(item)
+
+    # ----- showing it ---------------------------------------------------------------
+    def _make_card(self, item):
+        item.card = ui.DownloadCard(lambda key: self._card_action(item, key))
+        self.cards.insertWidget(0, item.card)   # newest on top
+
+    def _card_action(self, item, key):
+        has_file = item.file_path is not None and item.file_path.exists()
+        if key == 'toggle':
+            self._pause_item(item) if item.status == 'Downloading' else self._resume_item(item)
+        elif key == 'open':
+            if has_file:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(item.file_path)))
+        elif key == 'folder':
+            _show_in_folder(item.file_path if has_file else None, item.dest, self)
+        elif key == 'remove':
+            self._remove_download(item)
+        elif key == 'more':
+            self._card_menu(item, has_file)
+
+    def _card_menu(self, item, has_file):
+        menu = QMenu(self)
+        if item.status == 'Downloading' or (item.status == 'Queued' and not item.retries):
+            menu.addAction('Pause', lambda: self._pause_item(item))
+        elif item.status != 'Complete':
+            menu.addAction('Try Again Now' if item.status in ('Failed', 'Missing', 'Queued') else 'Resume',
+                           lambda: self._resume_item(item))
+        if has_file:
+            menu.addAction('Open', lambda: self._card_action(item, 'open'))
+        menu.addAction('Show in Folder' if has_file else 'Open Folder', lambda: self._card_action(item, 'folder'))
+        menu.addAction('Copy Link', lambda: self._copy_link(item))
+        if item.error:
+            menu.addAction('What Went Wrong...', lambda: QMessageBox.information(self, item.name, item.error))
+        menu.addSeparator()
+        if has_file:
+            menu.addAction('Delete File...', lambda: self._delete_file(item))
+        menu.addAction('Remove from List', lambda: self._remove_download(item))
+        menu.exec(QCursor.pos())
+
+    def _copy_link(self, item):
+        self._last_clip = item.url              # our own copy: do not offer it
+        QApplication.clipboard().setText(item.url)
+
+    def _refresh(self, item):
+        card, s = item.card, self._scheme
+        if card is None:
+            return
+        status, total, done = item.status, item.total, item.downloaded
+        running = status == 'Downloading'
+        colour = {'Complete': s['ok'], 'Failed': s['bad'], 'Paused': s['warn'], 'Downloading': s['accent']}.get(
+            status, s['muted'])
+        card.name.setText(item.name)
+        card.name.setToolTip(item.url)
+        card.set_kind(ui.kind_icon(item.name, item.is_torrent, item.is_media), colour)
+
+        fraction = min(1.0, done / total) if total else 0.0
+        if status == 'Complete':
+            fraction = 1.0
+        pieces = [fraction]
+        transfer = item.worker.transfer if item.worker is not None else None
+        if transfer is not None and len(transfer.sizes) > 1:
+            pieces = [d / size if size else 1.0 for d, size in zip(transfer.done, transfer.sizes)]
+        card.bar.set_state(pieces, running and not total, colour, s['track'])
+        card.percent.setText(f'{int(fraction * 100)}%' if total or status == 'Complete' else '')
+
+        amount = _fmt_size(done) if not total or status == 'Complete' else f'{_fmt_size(done)} of {_fmt_size(total)}'
+        if running:
+            parts = [amount, _fmt_rate(item.speed)]
+            left = _eta_seconds(item)
+            if left is not None:
+                parts.append(f'{_fmt_eta(left)} left')
+            if not done and not total:
+                parts = ['Looking for peers...' if item.is_torrent else 'Connecting...']
+        elif status == 'Queued' and item.retry_at > time.monotonic():
+            parts = [f'Trying again in {_fmt_eta(item.retry_at - time.monotonic())}', item.error]
+        elif status == 'Failed':
+            parts = ['Failed', item.error or 'Press the button to try again']
+        elif status == 'Missing':
+            parts = ['The file was moved or deleted']
+        elif status == 'Queued':
+            parts = ['Waiting in the queue'] + ([amount] if done else [])
+        else:
+            parts = [status, amount if done else '']
+        if item.is_media and item.unfinished:
+            parts.append(media_downloader.QUALITIES.get(item.quality, item.quality))
+        card.info.setText('   |   '.join(p for p in parts if p))
+        card.info.setToolTip(item.error)
+
+        again = status in ('Failed', 'Missing')
+        card.set_button('toggle', 'pause' if running else 'rotate-right' if again else 'play',
+                        'Pause' if running else 'Try again' if again else 'Start now' if status == 'Queued' else 'Resume',
+                        s, visible=status != 'Complete')
+        card.set_button('open', 'arrow-down', 'Open the file', s, visible=False)
+        card.set_button('folder', 'folder-open', 'Show in folder', s)
+        card.set_button('more', 'ellipsis-vertical', 'More', s)
+        card.set_button('remove', 'xmark', 'Remove from list', s)
+        card.setVisible(self._shown(item))
+
+    def _shown(self, item):
+        return self._filter == 'all' or item.unfinished == (self._filter == 'active')
+
+    def _set_filter(self, key):
+        self._filter = key
+        for item in self._items:
+            item.card.setVisible(self._shown(item))
+        self._update_summary()
+
+    def _update_summary(self):
+        active = [i for i in self._items if i.status == 'Downloading']
+        unfinished = sum(1 for i in self._items if i.unfinished)
+        queued = sum(1 for i in self._items if i.status == 'Queued')
+        self.speed_total.setText(_fmt_rate(sum(i.speed for i in active)))
+        self.summary.setText(f'{len(active)} running, {queued} waiting' if active or queued else 'Idle')
+        counts = {'all': len(self._items), 'active': unfinished, 'finished': len(self._items) - unfinished}
+        for key, label in (('all', 'All'), ('active', 'Unfinished'), ('finished', 'Finished')):
+            self.tabs[key].setText(f'{label}  {counts[key]}')
+        self.empty.setVisible(counts[self._filter] == 0)
+        self.empty.setText('No downloads yet.\nPaste a link above, or drop one anywhere in this window.'
+                           if not self._items else 'Nothing here.')
+        self.clear_btn.setEnabled(counts['finished'] > 0)
+        self.pause_all_btn.setEnabled(bool(active or queued))
+        self.resume_all_btn.setEnabled(any(i.status in ('Paused', 'Failed') for i in self._items))
+        if self.tray is not None:
+            self.tray.setToolTip(f'{APP_NAME}: {self.speed_total.text()}, {self.summary.text()}' if active else APP_NAME)
+
+    def _tick(self):
+        self._pump()
+        for item in self._items:
+            if item.status == 'Downloading' or (item.status == 'Queued' and item.retry_at):
+                self._refresh(item)
+        self._update_summary()
+        self.graph.add(sum(i.speed for i in self._items if i.status == 'Downloading'))
+
+    # ----- speed limit ------------------------------------------------------------------
+    def _limit_rate(self):
+        return _as_int(self.settings['limit_kb'], 0) * 1024
+
+    def _limit_changed(self, _index):
+        self._save_setting('limit_kb', self.limit_box.currentData())
+        self.limiter.set_rate(self._limit_rate())
+        torrent_downloader.set_rate_limit(self._limit_rate())
 
     def _about(self):
         site = (f'<p><a href="{APP_HOMEPAGE}">{APP_HOMEPAGE}</a></p>'
@@ -1212,11 +1344,7 @@ class DownloadWindow(QMainWindow):
                                       cookies=req.get('cookies'), filename=req.get('filename'))
             if item is not None:
                 self.statusBar().showMessage(f'From your browser: {item.name}', 5000)
-        if self.isMinimized():
-            self.showNormal()
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        self._bring_forward()
 
     def _browser_integration(self):
         if sys.platform.startswith('linux') and browser_setup.system_registered():
@@ -1351,82 +1479,43 @@ class DownloadWindow(QMainWindow):
         except (AttributeError, OSError) as exc:
             QMessageBox.warning(self, 'Update', f'Could not start the installer: {exc}')
 
+    # ----- closing --------------------------------------------------------------------------
+    def _quit(self):
+        self._quitting = True
+        self.close()
+
     def closeEvent(self, event):
-        # Mark anything still downloading as interrupted (not lost): it will
-        # auto-resume on the next launch. Paused/Canceled rows are untouched.
-        # Progress + totals are flushed so the next session shows the queue
-        # exactly as left.
+        busy = any(i.status in ('Downloading', 'Queued') for i in self._items)
+        if not self._quitting and busy and self.tray is not None and self.settings['keep_running']:
+            event.ignore()
+            self.hide()
+            self.tray.showMessage(APP_NAME, 'Still downloading. Click the icon to open the window, '
+                                  'or right-click it to exit.', QSystemTrayIcon.MessageIcon.Information, 6000)
+            return
+        # Whatever is running goes back in the queue and continues at the next start.
+        self._quitting = True
+        self._timer.stop()
+        self._clip_timer.stop()
+        self._save_setting('window', [self.width(), self.height()])
+        threads = []
         for item in self._items:
-            if item.worker is not None and item.status == 'Downloading':
+            if item.worker is not None:
                 item.worker.stop()
-        for item in self._items:
-            if item.db_id is not None:
-                try:
-                    if item.status == 'Downloading':
-                        total = (item.worker.total if item.worker is not None
-                                 else item.total)
-                        self.store.update(item.db_id, status='Downloading',
-                                          downloaded=item.downloaded,
-                                          total=total)
-                    elif item.status in ('Paused', 'Canceled', 'Failed',
-                                         'Complete', 'Missing'):
-                        self.store.update(item.db_id, status=item.status,
-                                          downloaded=item.downloaded,
-                                          total=item.total)
-                except Exception:
-                    pass
+                threads.append(item.thread)
+            self._store(item, status=item.status, downloaded=int(item.downloaded or 0), total=item.total)
+        until = time.monotonic() + 1.5          # let them close their files properly
+        for thread in threads:
+            thread.join(max(0.0, until - time.monotonic()))
         if self._handoff is not None:
             self._handoff.stop()
+        if self.tray is not None:
+            self.tray.hide()
         try:
             self.store.close()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         event.accept()
-
-
-
-_WINDOWS_QSS = """
-QMainWindow, QDialog { background: #f3f3f3; }
-QWidget { color: #1b1b1b; font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-size: 13px; }
-QLineEdit, QSpinBox {
-    background: white; border: 1px solid #b7b7b7; border-radius: 3px;
-    padding: 4px 6px;
-}
-QLineEdit:focus, QSpinBox:focus { border: 1px solid #0078d7; }
-QPushButton { background: #e1e1e1; border: 1px solid #adadad; border-radius: 3px; padding: 5px 12px; }
-QPushButton:hover { background: #e5f1fb; border-color: #0078d7; }
-QPushButton:pressed { background: #cce4f7; }
-QPushButton:disabled { color: #9a9a9a; background:#efefef; }
-QTableWidget { background: white; border: 1px solid #c5c5c5; }
-QHeaderView::section {
-    background: #efefef; color: #333; padding: 5px 6px; font-weight: 600;
-    border: none; border-right: 1px solid #dadada; border-bottom: 1px solid #dadada;
-}
-QProgressBar { border: 1px solid #b7b7b7; border-radius: 2px; background: #f5f5f5; text-align: center; }
-QProgressBar::chunk { background: #0078d7; border-radius: 1px; }
-QMenuBar { background: #f3f3f3; border-bottom: 1px solid #dadada; }
-QMenuBar::item { padding: 4px 8px; background: transparent; }
-QMenuBar::item:selected { background: #e5f1ff; }
-QMenu { background: #fbfbfb; border: 1px solid #c5c5c5; }
-QMenu::item:selected { background: #cce4ff; }
-QStatusBar { background: #f3f3f3; border-top: 1px solid #d9d9d9; }
-"""
-
-# Dark desktop styles: the look is built from the current GTK theme's own colours, so the app matches whatever dark
-# style is active. Read by a small helper process: GTK and Qt are not mixed in one process.
-_GTK_COLOURS = r'''
-import json, gi
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
-ctx = Gtk.Window().get_style_context()
-out = {}
-for name in ("theme_bg_color", "theme_fg_color", "theme_base_color", "theme_text_color",
-             "theme_selected_bg_color", "theme_selected_fg_color", "borders"):
-    ok, c = ctx.lookup_color(name)
-    if ok:
-        out[name] = "#%02x%02x%02x" % (round(c.red * 255), round(c.green * 255), round(c.blue * 255))
-print(json.dumps(out))
-'''
+        QTimer.singleShot(0, QApplication.quit)
 
 
 def _show_in_folder(path, folder, parent=None):
@@ -1502,6 +1591,23 @@ def _open_in_package_installer(path):
     return True
 
 
+# "Match the Desktop": colours of the current GTK theme, read by a small helper process (GTK and Qt are not
+# mixed in one process).
+_GTK_COLOURS = r'''
+import json, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+ctx = Gtk.Window().get_style_context()
+out = {}
+for name in ("theme_bg_color", "theme_fg_color", "theme_base_color", "theme_text_color",
+             "theme_selected_bg_color", "theme_selected_fg_color", "borders"):
+    ok, c = ctx.lookup_color(name)
+    if ok:
+        out[name] = "#%02x%02x%02x" % (round(c.red * 255), round(c.green * 255), round(c.blue * 255))
+print(json.dumps(out))
+'''
+
+
 def _theme_colours():
     """The desktop's GTK theme colours, or None (no GTK, no display, a timeout or any error)."""
     import json
@@ -1517,79 +1623,6 @@ def _theme_colours():
         return c if 'theme_bg_color' in c and 'theme_fg_color' in c else None
     except Exception:
         return None
-
-
-def _rgb(h):
-    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
-
-
-def _luma(h):
-    r, g, b = _rgb(h)
-    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
-
-
-def _mix(a, b, t):
-    """Blend colour a toward colour b by t (0..1)."""
-    return '#%02x%02x%02x' % tuple(round(x + (y - x) * t) for x, y in zip(_rgb(a), _rgb(b)))
-
-
-def _dark_scheme(c):
-    bg, fg = c['theme_bg_color'], c['theme_fg_color']
-    accent = c.get('theme_selected_bg_color', '#3daee9')
-    return dict(
-        bg=bg, fg=fg,
-        base=c.get('theme_base_color', _mix(bg, '#000000', 0.25)),
-        text=c.get('theme_text_color', fg),
-        border=c.get('borders', _mix(bg, fg, 0.22)),
-        button=_mix(bg, fg, 0.07), button_hover=_mix(bg, accent, 0.28), button_pressed=_mix(bg, accent, 0.45),
-        header=_mix(bg, fg, 0.05), muted=_mix(fg, bg, 0.45),
-        accent=accent, accent_fg=c.get('theme_selected_fg_color', '#ffffff'),
-        accent_hover=_mix(accent, fg, 0.15), accent_text=_mix(accent, '#ffffff', 0.35))
-
-
-def _dark_palette(s):
-    from PySide6.QtGui import QColor, QPalette
-    p = QPalette()
-    for role, key in ((QPalette.Window, 'bg'), (QPalette.WindowText, 'fg'), (QPalette.Base, 'base'),
-                      (QPalette.AlternateBase, 'header'), (QPalette.Text, 'text'), (QPalette.Button, 'button'),
-                      (QPalette.ButtonText, 'fg'), (QPalette.Highlight, 'accent'), (QPalette.HighlightedText, 'accent_fg'),
-                      (QPalette.ToolTipBase, 'base'), (QPalette.ToolTipText, 'fg'), (QPalette.PlaceholderText, 'muted'),
-                      (QPalette.Link, 'accent_text')):
-        p.setColor(role, QColor(s[key]))
-    p.setColor(QPalette.Disabled, QPalette.Text, QColor(s['muted']))
-    p.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(s['muted']))
-    return p
-
-
-_DARK_QSS = """
-QMainWindow, QDialog {{ background: {bg}; }}
-QWidget {{ color: {fg}; font-family: 'Segoe UI', 'Ubuntu', sans-serif; font-size: 13px; }}
-QLineEdit, QSpinBox {{
-    background: {base}; color: {text}; border: 1px solid {border}; border-radius: 3px;
-    padding: 4px 6px;
-}}
-QLineEdit:focus, QSpinBox:focus {{ border: 1px solid {accent_text}; }}
-QPushButton {{ background: {button}; border: 1px solid {border}; border-radius: 3px; padding: 5px 12px; }}
-QPushButton:hover {{ background: {button_hover}; border-color: {accent_text}; }}
-QPushButton:pressed {{ background: {button_pressed}; }}
-QPushButton:disabled {{ color: {muted}; background: {bg}; }}
-QTableWidget {{ background: {base}; border: 1px solid {border}; gridline-color: {border}; }}
-QHeaderView::section {{
-    background: {header}; color: {fg}; padding: 5px 6px; font-weight: 600;
-    border: none; border-right: 1px solid {border}; border-bottom: 1px solid {border};
-}}
-QProgressBar {{ border: 1px solid {border}; border-radius: 2px; background: {base}; color: {fg}; text-align: center; }}
-QProgressBar::chunk {{ background: {accent}; border-radius: 1px; }}
-QMenuBar {{ background: {bg}; border-bottom: 1px solid {border}; }}
-QMenuBar::item {{ padding: 4px 8px; background: transparent; }}
-QMenuBar::item:selected {{ background: {button_hover}; }}
-QMenu {{ background: {base}; border: 1px solid {border}; }}
-QMenu::item:selected {{ background: {accent}; color: {accent_fg}; }}
-QStatusBar {{ background: {bg}; border-top: 1px solid {border}; }}
-QCheckBox::indicator {{ border: 1px solid {border}; background: {base}; width: 13px; height: 13px; border-radius: 2px; }}
-QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent_text}; }}
-QToolTip {{ background: {base}; color: {fg}; border: 1px solid {border}; }}
-"""
 
 
 def _fmt_size(n):
@@ -1668,6 +1701,50 @@ def _looks_like_url(text: str) -> bool:
     return False
 
 
+#: Endings that mean "a file", for links copied to the clipboard.
+_FILE_LINK = re.compile(
+    r'\.(zip|rar|7z|tar|gz|tgz|xz|bz2|zst|iso|img|deb|rpm|apk|exe|msi|dmg|appimage|bin|jar|cab|'
+    r'mp4|mkv|webm|avi|mov|m4v|mp3|m4a|flac|wav|ogg|opus|aac|pdf|epub|docx?|xlsx?|pptx?|od[tsp]|csv|torrent)$', re.I)
+
+
+def _is_file_link(text):
+    """Is this copied text worth offering? Files, video pages and torrents; not every web address."""
+    if not _looks_like_url(text):
+        return False
+    if _is_torrent_input(text):
+        return True
+    from urllib.parse import unquote, urlparse
+    try:
+        p = urlparse(text)
+    except ValueError:
+        return False
+    if p.scheme.lower() not in ('http', 'https') or not p.netloc:
+        return False
+    if media_downloader.is_ytdlp_url(text):
+        return len(p.path) > 1                  # a video, not the site's front page
+    return bool(_FILE_LINK.search(unquote(p.path)))
+
+
+def _with_scheme(text):
+    """'example.com/file.zip' -> 'https://example.com/file.zip'; '' if it is no address at all."""
+    return f'https://{text}' if re.match(r'^[\w-]+(\.[\w-]+)+(:\d+)?/\S', text) else ''
+
+
+def _as_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _path_size(path):
+    """Bytes in a file, or 0 (a torrent's folder keeps the size the engine reported)."""
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
 def _forward_to_running(argv):
     """If a Macra Downloader window is already open, give it this launch's links
     (or just bring it forward) and return True."""
@@ -1687,6 +1764,7 @@ def main():
     if _forward_to_running(sys.argv):
         return
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)        # the window may hide while downloads go on; it quits itself
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName(APP_PUBLISHER)
